@@ -511,8 +511,16 @@ fn reference_dims(specs: &[RowSpec], pages_pt: &[(f32, f32)]) -> (f32, f32) {
     let dims: Vec<(f32, f32)> = specs.iter().map(|spec| row_dims(pages_pt, spec)).collect();
     let limit_w = limit(dims.iter().map(|&(width, _)| width).collect());
     let limit_h = limit(dims.iter().map(|&(_, height)| height).collect());
-    dims.into_iter()
+    let usual: Vec<(f32, f32)> = dims
+        .iter()
+        .copied()
         .filter(|&(width, height)| width <= limit_w && height <= limit_h)
+        .collect();
+    // Of two rows, one portrait and one landscape, neither is usual next to
+    // the other, so both count.
+    let counted = if usual.is_empty() { dims } else { usual };
+    counted
+        .into_iter()
         .fold((0.0, 0.0), |(max_w, max_h), (width, height)| (max_w.max(width), max_h.max(height)))
 }
 
@@ -3528,6 +3536,13 @@ mod tests {
             .collect();
         let specs = build_row_specs(pages.len(), Spread::None);
         assert_eq!(reference_dims(&specs, &pages), (792.0, 792.0));
+    }
+
+    #[test]
+    fn one_portrait_and_one_landscape_page_both_count() {
+        let pages = [(595.0, 842.0), (842.0, 595.0)];
+        let specs = build_row_specs(pages.len(), Spread::None);
+        assert_eq!(reference_dims(&specs, &pages), (842.0, 842.0));
     }
 
     #[test]
