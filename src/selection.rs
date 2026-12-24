@@ -258,6 +258,9 @@ mod tests {
         let page = page(&["the hyphen\u{AD}", "ation of", "words"]);
         assert_eq!(page.copied_text(0, page.len()), "the hyphenation of\nwords");
         assert_eq!(page.copied_text(4, 18), "hyphenation");
+        // An ordinary hyphen may be the word's own, so it stays.
+        let page = self::page(&["a well-", "known fact"]);
+        assert_eq!(page.copied_text(0, page.len()), "a well-\nknown fact");
     }
 
     #[test]

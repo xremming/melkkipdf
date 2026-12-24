@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 
 use icu_casemap::{CaseMapper, CaseMapperBorrowed};
 use icu_normalizer::DecomposingNormalizerBorrowed;
-use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup};
+use icu_properties::props::{
+    DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup, Script,
+};
+use icu_properties::script::ScriptWithExtensions;
 use icu_properties::{
     CodePointMapData, CodePointMapDataBorrowed, CodePointSetData, CodePointSetDataBorrowed,
 };
@@ -47,7 +50,7 @@ pub struct PageText {
     /// `text` as search matches it: each character through [`fold_into`],
     /// with runs of whitespace again as one space, since punctuation that
     /// folds away can leave two in a row, and none where a line ends in a
-    /// soft hyphen.
+    /// hyphen or breaks text in a script written without spaces.
     folded: String,
     /// For each byte of `folded`, where the character of `text` it came from
     /// starts. Folding changes lengths, as 'ß' to "ss" and 'é' to "e", so a
@@ -96,19 +99,24 @@ pub struct Snippet {
 #[derive(Default)]
 pub struct PageTextBuilder {
     page: PageText,
-    /// Whether a line ended in a soft hyphen and nothing searchable has come
+    /// Whether a line ended in a hyphen and nothing searchable has come
     /// since, so the word it split goes on without a space in `folded`.
     joining: bool,
+    /// Whether a line has started and nothing searchable has come since, so
+    /// a space `folded` ends with may stand for no more than the line break.
+    broken: bool,
 }
 
 impl PageTextBuilder {
     /// Starts a line spanning `top` to `bottom` points from the page's top.
     pub fn start_line(&mut self, top: f32, bottom: f32) {
-        // A word hyphenated with a soft hyphen at the end of the line goes on
-        // on the next, so only `text` gets a space there, for the snippet,
-        // and the word is still found whole.
+        // A word hyphenated at the end of the line goes on on the next, so
+        // only `text` gets a space there, for the snippet, and the word is
+        // still found whole. So is a compound such as "well-known" that
+        // breaks after its own hyphen, as the hyphen folds away within a
+        // line too.
         let line = self.page.text.trim_end_matches(' ');
-        if line.ends_with(SOFT_HYPHEN) {
+        if ends_in_hyphen(line) {
             self.joining = true;
             // A space the line ends with comes after the hyphen, so it does
             // not end the word either.
@@ -127,6 +135,7 @@ impl PageTextBuilder {
             *glyph = BETWEEN_LINES;
         }
         self.push_space(BETWEEN_LINES);
+        self.broken = true;
         self.page.lines.push((top, bottom));
     }
 
@@ -145,7 +154,11 @@ impl PageTextBuilder {
             fold_into(character, &mut self.page.folded);
             let added = self.page.folded.len() - folded_from;
             if added > 0 {
+                if self.broken {
+                    self.join_unspaced(folded_from);
+                }
                 self.joining = false;
+                self.broken = false;
             }
             self.page.origin.extend(std::iter::repeat_n(start, added));
         }
@@ -164,6 +177,22 @@ impl PageTextBuilder {
             // `text` is not empty either, so it now ends with the space this
             // one stands for, whether or not that space was just added.
             self.page.origin.push(self.page.text.len() as u32 - 1);
+        }
+    }
+
+    /// Takes the space before byte `at` of `folded` out again when only a line
+    /// break put it there: between two characters of scripts written without
+    /// spaces, which wrap in the middle of a word and leave nothing to show
+    /// for it that a reader would type.
+    fn join_unspaced(&mut self, at: usize) {
+        let folded = &mut self.page.folded;
+        let Some(before) = folded[..at].strip_suffix(' ') else {
+            return;
+        };
+        let unspaced = |character: Option<char>| character.is_some_and(is_unspaced);
+        if unspaced(before.chars().next_back()) && unspaced(folded[at..].chars().next()) {
+            folded.remove(at - 1);
+            self.page.origin.pop();
         }
     }
 
@@ -208,6 +237,38 @@ impl PageTextBuilder {
 }
 
 pub(crate) const SOFT_HYPHEN: char = '\u{AD}';
+
+/// Whether `line` ends in a hyphen that a word goes on after: a soft one, or
+/// an ordinary one right after a letter, which most typesetting programs
+/// break words with. After a space it is a dash, and after a digit more
+/// likely part of a range.
+fn ends_in_hyphen(line: &str) -> bool {
+    if line.ends_with(SOFT_HYPHEN) {
+        return true;
+    }
+    line.strip_suffix(['-', '\u{2010}', '\u{2011}'])
+        .and_then(|word| word.chars().rev().find(|&character| !is_diacritic(character)))
+        .is_some_and(char::is_alphabetic)
+}
+
+/// Whether `character` is of a script that is written without spaces between
+/// words: Chinese, Japanese, or one of South-East Asia's. Korean has them.
+fn is_unspaced(character: char) -> bool {
+    // By the extensions, which give the marks that Hiragana and Katakana
+    // share, such as 'ー', to both.
+    let scripts = ScriptWithExtensions::new();
+    [
+        Script::Han,
+        Script::Hiragana,
+        Script::Katakana,
+        Script::Thai,
+        Script::Lao,
+        Script::Khmer,
+        Script::Myanmar,
+    ]
+    .iter()
+    .any(|&script| scripts.has_script(character, script))
+}
 
 const NFKD: DecomposingNormalizerBorrowed<'static> = DecomposingNormalizerBorrowed::new_nfkd();
 const CASE: CaseMapperBorrowed<'static> = CaseMapper::new();
@@ -693,6 +754,43 @@ mod tests {
     }
 
     #[test]
+    fn a_word_broken_at_an_ordinary_hyphen_is_found_whole() {
+        for hyphen in ['-', '\u{2010}', '\u{2011}'] {
+            let first = format!("a hyphen{hyphen}");
+            let whole = format!("hyphen{hyphen} ation");
+            assert_eq!(found(&[&first, "ation rule"], "hyphenation"), [whole.as_str()]);
+            // With a space of its own at the end of the line too.
+            let spaced = format!("{first} ");
+            assert_eq!(found(&[&spaced, "ation rule"], "hyphenation"), [whole.as_str()]);
+        }
+        let compound = ["a well-", "known fact"];
+        for query in ["well-known", "wellknown"] {
+            assert_eq!(found(&compound, query), ["well- known"]);
+        }
+        assert_eq!(found(&compound, "known fact"), ["known fact"]);
+        assert_eq!(found(&["cafe\u{301}-", "bar"], "café-bar"), ["cafe\u{301}- bar"]);
+        // A dash after a space or a range is not a broken word.
+        assert_eq!(found(&["red -", "green"], "red green"), ["red - green"]);
+        assert_eq!(found(&["1990-", "1995"], "1990 1995"), ["1990- 1995"]);
+    }
+
+    #[test]
+    fn text_without_spaces_is_found_across_lines() {
+        assert_eq!(found(&["これは日本", "語の文章です"], "日本語"), ["日本 語"]);
+        assert_eq!(found(&["これは日本 ", "語の文章です"], "日本語"), ["日本 語"]);
+        assert_eq!(found(&["东西。中", "国人"], "中国"), ["中 国"]);
+        // A mark that Hiragana and Katakana share, and one that decomposes.
+        assert_eq!(found(&["コンピュー", "タ"], "コンピュータ"), ["コンピュー タ"]);
+        assert_eq!(found(&["りん", "ごが"], "りんごが"), ["りん ごが"]);
+        assert_eq!(found(&["ภาษา", "ไทย"], "ภาษาไทย"), ["ภาษา ไทย"]);
+        // Korean has spaces, and so does a line break between scripts.
+        assert_eq!(found(&["한국", "사람"], "한국 사람"), ["한국 사람"]);
+        assert_eq!(found(&["使用", "Windows"], "使用 windows"), ["使用 Windows"]);
+        // A space within a line is one the page shows.
+        assert_eq!(found(&["日本 語"], "日本語"), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_word_hyphenated_across_lines_has_an_area_per_line() {
         let pages = [page(&["a hyphen\u{AD}", "ation b"])];
         let hit = search(&pages, "hyphenation", 1).hits[0];
@@ -709,7 +807,7 @@ mod tests {
     fn every_word_on_a_page_can_be_found() {
         // Building each page also checks the index's invariants, in `finish`,
         // since tests run with debug assertions.
-        let pages: [&[&str]; 8] = [
+        let pages: [&[&str]; 10] = [
             &["hyphen\u{AD}", " ation"],
             &["abc ."],
             &["“ ”"],
@@ -718,6 +816,8 @@ mod tests {
             &["GROẞE eﬃcient Straße"],
             &["Cafe\u{301}", "next"],
             &["sß ßs", "C# AT&T"],
+            &["well- ", " known -", "fact"],
+            &["日本 ", "。", "語 ー", "ab"],
         ];
         for lines in pages {
             let pages = [page(lines)];
