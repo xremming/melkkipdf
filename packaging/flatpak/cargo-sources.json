@@ -3746,19 +3746,6 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/mupdf/mupdf-0.8.0.crate",
-        "sha256": "185fb74927a40c569b7152c01c73f4c0206059b8b3d37c7eb007cc3f63453b64",
-        "dest": "cargo/vendor/mupdf-0.8.0"
-    },
-    {
-        "type": "inline",
-        "contents": "{\"package\": \"185fb74927a40c569b7152c01c73f4c0206059b8b3d37c7eb007cc3f63453b64\", \"files\": {}}",
-        "dest": "cargo/vendor/mupdf-0.8.0",
-        "dest-filename": ".cargo-checksum.json"
-    },
-    {
-        "type": "archive",
-        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/mupdf-fonts-droid/mupdf-fonts-droid-0.8.0.crate",
         "sha256": "762db7ec55fe4d5f8928b08f8ed5bb2885077f87e8ef37aaaae1c7a1edcd2369",
         "dest": "cargo/vendor/mupdf-fonts-droid-0.8.0"

@@ -122,6 +122,9 @@ The task only runs when the lock file is newer than the list, and
 `flatpak:build` runs it first, so the flatpak is never built from a stale
 list.
 
+A crate in [`vendor/`](../vendor/README.md) is part of the checkout, so it is
+not on the list.
+
 The licences shipped with the packages are generated from the lock file too,
 and need the same:
 
