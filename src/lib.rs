@@ -1026,10 +1026,11 @@ fn sync_text_input(window: &MainWindow) {
 /// running, `paths` open as tabs in its window instead.
 pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
-    let listener = match instance::claim(&paths) {
-        instance::Claim::First(listener) => Some(listener),
+    let (listener, beside) = match instance::claim(&paths) {
+        instance::Claim::First(listener) => (Some(listener), false),
         instance::Claim::Forwarded => return Ok(()),
-        instance::Claim::Alone => None,
+        instance::Claim::Beside => (None, true),
+        instance::Claim::Alone => (None, false),
     };
 
     let window = MainWindow::new()?;
@@ -1040,9 +1041,13 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
     // when the window is actually shown, so setting it here is in time.
     slint::set_xdg_app_id("io.github.xremming.MelkkiPDF")?;
 
+    let mut store = Store::open_default();
+    if beside {
+        store.leave_session();
+    }
     let app = App::new(
         &window,
-        Store::open_default(),
+        store,
         Clipboard::system(),
         Opener::system(),
         semantic::EmbeddingModel::locate(),

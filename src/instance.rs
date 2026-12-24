@@ -34,8 +34,11 @@ pub enum Claim {
     /// The documents went to the instance already running, which leaves
     /// nothing for this one to do.
     Forwarded,
-    /// Whether another instance runs could not be told, or it could not be
-    /// reached, so this one opens a window of its own as it did before.
+    /// Another instance runs but could not be handed the documents, so this one
+    /// opens a window of its own beside it, and leaves it the tabs to reopen.
+    Beside,
+    /// Whether another instance runs could not be told, so this one opens a
+    /// window as if there were none.
     Alone,
 }
 
@@ -88,7 +91,7 @@ fn claim_in(directory: &Path, paths: &[String], may_forward: bool) -> Claim {
     match try_claim(directory, paths, may_forward) {
         Ok(claim) => claim,
         Err(err) => {
-            log!("Failed to reach another instance, so opening a window of its own: {err}.");
+            log!("Failed to tell whether another instance runs, so opening a window: {err}.");
             Claim::Alone
         }
     }
@@ -113,10 +116,13 @@ fn try_claim(directory: &Path, paths: &[String], may_forward: bool) -> io::Resul
             Ok(Claim::First(Listener { lock, socket }))
         }
         Err(TryLockError::WouldBlock) if may_forward => {
-            forward(&socket, paths)?;
+            if let Err(err) = forward(&socket, paths) {
+                log!("Failed to reach the other instance, so opening a window beside it: {err}.");
+                return Ok(Claim::Beside);
+            }
             Ok(Claim::Forwarded)
         }
-        Err(TryLockError::WouldBlock) => Ok(Claim::Alone),
+        Err(TryLockError::WouldBlock) => Ok(Claim::Beside),
         Err(TryLockError::Error(err)) => Err(err),
     }
 }
@@ -206,6 +212,7 @@ mod tests {
         match claim {
             Claim::First(listener) => listener,
             Claim::Forwarded => panic!("expected the first instance, but it forwarded"),
+            Claim::Beside => panic!("expected the first instance, but it ran beside another"),
             Claim::Alone => panic!("expected the first instance, but it ran alone"),
         }
     }
@@ -237,10 +244,10 @@ mod tests {
     }
 
     #[test]
-    fn a_later_instance_that_may_not_forward_runs_alone() {
-        let directory = scratch("alone");
+    fn a_later_instance_that_may_not_forward_runs_beside_the_first() {
+        let directory = scratch("beside");
         let _listener = first(claim_in(&directory.0, &[], true));
-        assert!(matches!(claim_in(&directory.0, &[], false), Claim::Alone));
+        assert!(matches!(claim_in(&directory.0, &[], false), Claim::Beside));
     }
 
     #[test]

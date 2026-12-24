@@ -124,13 +124,45 @@ pub struct Session {
 /// The remembered settings, loaded from and saved to one file. Changes are
 /// kept in memory and only written by [`Store::save`], and only when there is
 /// something new to write.
+///
+/// Two viewers can run at once and share the file (see
+/// [`crate::instance::Claim`]), so a save merges what changed here into what
+/// the file holds by then rather than replace what the other has saved.
 pub struct Store {
     /// Where the file lives, or `None` for a store that is never written.
     file: Option<PathBuf>,
     documents: HashMap<PathBuf, DocumentEntry>,
     session: Session,
     image_filters: ImageFilters,
-    dirty: bool,
+    /// Whether the tabs to reopen are this viewer's to write.
+    keeps_session: bool,
+    changes: Changes,
+}
+
+/// What has changed since the store was last written.
+#[derive(Default)]
+struct Changes {
+    /// The documents opened or changed.
+    documents: HashMap<PathBuf, DocumentChanges>,
+    session: bool,
+    image_filters: bool,
+}
+
+#[derive(Default)]
+struct DocumentChanges {
+    settings: bool,
+    /// The pages whose flags were added, changed or taken away.
+    flags: HashSet<usize>,
+}
+
+impl Changes {
+    fn is_empty(&self) -> bool {
+        self.documents.is_empty() && !self.session && !self.image_filters
+    }
+
+    fn document(&mut self, path: &Path) -> &mut DocumentChanges {
+        self.documents.entry(path.to_path_buf()).or_default()
+    }
 }
 
 impl Store {
@@ -158,7 +190,8 @@ impl Store {
             documents: HashMap::new(),
             session: Session::default(),
             image_filters: ImageFilters::default(),
-            dirty: false,
+            keeps_session: true,
+            changes: Changes::default(),
         }
     }
 
@@ -174,8 +207,7 @@ impl Store {
         let left_alone = match read(&file) {
             Ok(Contents::Missing) => return store,
             Ok(Contents::State(state)) => {
-                store.documents =
-                    state.documents.into_iter().map(|entry| (entry.path.clone(), entry)).collect();
+                store.documents = by_path(state.documents);
                 store.session = state.session;
                 store.image_filters = state.image_filters;
                 return store;
@@ -212,7 +244,7 @@ impl Store {
             bookmarks: Vec::new(),
         });
         entry.last_opened = now;
-        self.dirty = true;
+        self.changes.document(path);
     }
 
     /// The bookmarks of the document at `path`, sorted by page.
@@ -238,7 +270,7 @@ impl Store {
         let hue = next_hue(&entry.bookmarks);
         let shape = next_shape(&entry.bookmarks);
         entry.bookmarks.insert(at, Bookmark { page, hue, shape });
-        self.dirty = true;
+        self.changes.document(path).flags.insert(page);
         entry.bookmarks.clone()
     }
 
@@ -253,7 +285,7 @@ impl Store {
             && bookmark.hue != hue
         {
             bookmark.hue = hue;
-            self.dirty = true;
+            self.changes.document(path).flags.insert(page);
         }
         entry.bookmarks.clone()
     }
@@ -268,7 +300,7 @@ impl Store {
             && bookmark.shape != shape
         {
             bookmark.shape = shape;
-            self.dirty = true;
+            self.changes.document(path).flags.insert(page);
         }
         entry.bookmarks.clone()
     }
@@ -282,7 +314,7 @@ impl Store {
         let before = entry.bookmarks.len();
         entry.bookmarks.retain(|bookmark| bookmark.page != page);
         if entry.bookmarks.len() != before {
-            self.dirty = true;
+            self.changes.document(path).flags.insert(page);
         }
         entry.bookmarks.clone()
     }
@@ -293,7 +325,7 @@ impl Store {
             Some(entry) if entry.settings == settings => {}
             Some(entry) => {
                 entry.settings = settings;
-                self.dirty = true;
+                self.changes.document(path).settings = true;
             }
             None => {
                 self.record_open(path);
@@ -309,8 +341,14 @@ impl Store {
     pub fn set_session(&mut self, session: Session) {
         if self.session != session {
             self.session = session;
-            self.dirty = true;
+            self.changes.session = self.keeps_session;
         }
+    }
+
+    /// Leaves the tabs to reopen to another viewer already running, so the
+    /// ones open here are never written.
+    pub fn leave_session(&mut self) {
+        self.keeps_session = false;
     }
 
     pub fn image_filters(&self) -> ImageFilters {
@@ -320,75 +358,162 @@ impl Store {
     pub fn set_image_filters(&mut self, filters: ImageFilters) {
         if self.image_filters != filters {
             self.image_filters = filters;
-            self.dirty = true;
+            self.changes.image_filters = true;
         }
     }
 
-    /// Writes the store out if anything changed since it was last written.
+    /// Writes what changed since the store was last written, if anything did,
+    /// and takes in what another viewer has written to the file meanwhile.
     pub fn save(&mut self) -> io::Result<()> {
-        if !self.dirty {
+        if self.changes.is_empty() {
             return Ok(());
         }
-        self.forget_oldest();
-        let Some(file) = &self.file else {
-            self.dirty = false;
+        let Some(file) = self.file.clone() else {
+            forget_oldest(&mut self.documents, &self.session.tabs);
+            self.changes = Changes::default();
             return Ok(());
         };
-
-        // A path that is not valid UTF-8 cannot be written as a JSON string, so
-        // such a document is not remembered rather than failing the whole save.
-        let mut documents: Vec<DocumentEntry> = self
-            .documents
-            .values()
-            .filter(|entry| entry.path.to_str().is_some())
-            .cloned()
-            .collect();
-        documents.sort_by(|a, b| a.path.cmp(&b.path));
-        // Dropping a tab moves the ones after it down, so the active index
-        // has to follow its tab, or go if the tab itself was dropped.
-        let mut session = Session::default();
-        for (index, tab) in self.session.tabs.iter().enumerate() {
-            if tab.to_str().is_none() {
-                continue;
-            }
-            if self.session.active == Some(index) {
-                session.active = Some(session.tabs.len());
-            }
-            session.tabs.push(tab.clone());
-        }
-        let state =
-            StateFile { version: VERSION, documents, session, image_filters: self.image_filters };
-        let contents = serde_json::to_vec_pretty(&state).map_err(io::Error::other)?;
-
         if let Some(directory) = file.parent() {
             fs::create_dir_all(directory)?;
         }
-        replace(file, &contents)?;
-        self.dirty = false;
+        let _lock = lock_beside(&file);
+        let stored = match read(&file)? {
+            Contents::State(state) => state,
+            Contents::Missing => self.everything(),
+            Contents::Garbled(reason) => {
+                move_aside(&file, &reason)?;
+                self.everything()
+            }
+            Contents::Newer => {
+                log!(
+                    "Settings in {} now come from a newer version, so they are left alone and \
+                     nothing more is remembered this run.",
+                    file.display()
+                );
+                self.file = None;
+                return Ok(());
+            }
+        };
+
+        let mut documents = by_path(stored.documents);
+        self.merge_into(&mut documents);
+        let session = if self.changes.session { self.session.clone() } else { stored.session };
+        forget_oldest(&mut documents, self.session.tabs.iter().chain(&session.tabs));
+        // A path that is not valid UTF-8 cannot be written as a JSON string, so
+        // such a document is not remembered rather than failing the whole save.
+        let mut entries: Vec<DocumentEntry> =
+            documents.values().filter(|entry| entry.path.to_str().is_some()).cloned().collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let state = StateFile {
+            version: VERSION,
+            documents: entries,
+            session: saveable(&session),
+            image_filters: if self.changes.image_filters {
+                self.image_filters
+            } else {
+                stored.image_filters
+            },
+        };
+        replace(&file, &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?)?;
+
+        // The documents open here go on as the window shows them.
+        for tab in &self.session.tabs {
+            if let Some(entry) = self.documents.remove(tab) {
+                documents.insert(tab.clone(), entry);
+            }
+        }
+        self.documents = documents;
+        self.changes = Changes::default();
         Ok(())
     }
 
-    /// Drops the least recently opened documents beyond [`MAX_DOCUMENTS`],
-    /// sparing any that are open in a tab. A bookmarked document is spared
-    /// too: its view is disposable, but its bookmarks are the reader's own
-    /// work, and flagging takes enough effort that they cannot pile up.
-    fn forget_oldest(&mut self) {
-        if self.documents.len() <= MAX_DOCUMENTS {
-            return;
-        }
-        let open: HashSet<&PathBuf> = self.session.tabs.iter().collect();
-        let mut candidates: Vec<(u64, PathBuf)> = self
-            .documents
-            .values()
-            .filter(|entry| !open.contains(&entry.path) && entry.bookmarks.is_empty())
-            .map(|entry| (entry.last_opened, entry.path.clone()))
-            .collect();
-        candidates.sort();
-        let excess = self.documents.len() - MAX_DOCUMENTS;
-        for (_, path) in candidates.into_iter().take(excess) {
-            self.documents.remove(&path);
+    /// All that is remembered, for a file that no longer holds any of it.
+    fn everything(&self) -> StateFile {
+        StateFile {
+            version: VERSION,
+            documents: self.documents.values().cloned().collect(),
+            session: if self.keeps_session { self.session.clone() } else { Session::default() },
+            image_filters: self.image_filters,
         }
     }
+
+    /// Makes the changes to documents since the last save to `documents`.
+    fn merge_into(&self, documents: &mut HashMap<PathBuf, DocumentEntry>) {
+        for (path, changes) in &self.changes.documents {
+            let Some(ours) = self.documents.get(path) else {
+                continue;
+            };
+            let entry = documents.entry(path.clone()).or_insert_with(|| ours.clone());
+            entry.last_opened = entry.last_opened.max(ours.last_opened);
+            if changes.settings {
+                entry.settings = ours.settings.clone();
+            }
+            let changed = |bookmark: &Bookmark| changes.flags.contains(&bookmark.page);
+            entry.bookmarks.retain(|bookmark| !changed(bookmark));
+            entry.bookmarks.extend(ours.bookmarks.iter().filter(|bookmark| changed(bookmark)));
+            entry.bookmarks.sort_by_key(|bookmark| bookmark.page);
+        }
+    }
+}
+
+fn by_path(entries: Vec<DocumentEntry>) -> HashMap<PathBuf, DocumentEntry> {
+    entries.into_iter().map(|entry| (entry.path.clone(), entry)).collect()
+}
+
+/// `session` without the tabs whose paths cannot be written. Dropping a tab
+/// moves the ones after it down, so the active index has to follow its tab, or
+/// go if the tab itself was dropped.
+fn saveable(session: &Session) -> Session {
+    let mut saved = Session::default();
+    for (index, tab) in session.tabs.iter().enumerate() {
+        if tab.to_str().is_none() {
+            continue;
+        }
+        if session.active == Some(index) {
+            saved.active = Some(saved.tabs.len());
+        }
+        saved.tabs.push(tab.clone());
+    }
+    saved
+}
+
+/// Drops the least recently opened documents beyond [`MAX_DOCUMENTS`],
+/// sparing any that are `open` in a tab. A bookmarked document is spared too:
+/// its view is disposable, but its bookmarks are the reader's own work, and
+/// flagging takes enough effort that they cannot pile up.
+fn forget_oldest<'a>(
+    documents: &mut HashMap<PathBuf, DocumentEntry>,
+    open: impl IntoIterator<Item = &'a PathBuf>,
+) {
+    if documents.len() <= MAX_DOCUMENTS {
+        return;
+    }
+    let open: HashSet<&PathBuf> = open.into_iter().collect();
+    let mut candidates: Vec<(u64, PathBuf)> = documents
+        .values()
+        .filter(|entry| !open.contains(&entry.path) && entry.bookmarks.is_empty())
+        .map(|entry| (entry.last_opened, entry.path.clone()))
+        .collect();
+    candidates.sort();
+    let excess = documents.len() - MAX_DOCUMENTS;
+    for (_, path) in candidates.into_iter().take(excess) {
+        documents.remove(&path);
+    }
+}
+
+/// Keeps other viewers from saving to `file` until the lock is dropped, so
+/// none of them writes between the read and the write of a save here. The lock
+/// file is never removed, as another could be waiting on it. A file system
+/// without locks is no reason not to save, so there is not always one.
+fn lock_beside(file: &Path) -> Option<File> {
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(file.with_extension("json.lock"))
+        .ok()?;
+    lock.lock().ok()?;
+    Some(lock)
 }
 
 /// The state directory of the flatpak the viewer runs in, when it runs in one
@@ -523,7 +648,7 @@ mod tests {
     use super::{
         MAX_DOCUMENTS, PALETTE, SHAPES, Session, Shape, Store, flatpak_state_dir, replace,
     };
-    use crate::{FitMode, Spread, ViewSettings};
+    use crate::{FitMode, ImageFilters, Spread, ViewSettings};
 
     /// A fresh, empty directory for one test's settings file, removed again
     /// when the test is done with it.
@@ -802,6 +927,154 @@ mod tests {
 
         let loaded = Store::load(file);
         assert_eq!(loaded.session(), Session { tabs: vec!["/docs/a.pdf".into()], active: Some(0) });
+    }
+
+    fn pages(store: &Store, path: &Path) -> Vec<usize> {
+        store.bookmarks(path).iter().map(|bookmark| bookmark.page).collect()
+    }
+
+    #[test]
+    fn two_viewers_at_once_keep_each_others_changes() {
+        let directory = scratch("two");
+        let file = directory.join("documents.json");
+        let (shared, other) = (Path::new("/docs/a.pdf"), Path::new("/docs/b.pdf"));
+        let mut store = Store::load(file.clone());
+        store.toggle_bookmark(shared, 1);
+        store.toggle_bookmark(shared, 2);
+        store.save().unwrap();
+
+        // Both have loaded the file before either changes anything.
+        let mut a = Store::load(file.clone());
+        let mut b = Store::load(file.clone());
+        a.toggle_bookmark(shared, 3);
+        a.remove_bookmark(shared, 1);
+        a.toggle_bookmark(other, 5);
+        a.set_image_filters(ImageFilters { hide_small: false, group_repeats: false });
+        a.save().unwrap();
+        b.update(shared, custom());
+        b.set_bookmark_hue(shared, 2, 77);
+        b.save().unwrap();
+
+        let loaded = Store::load(file.clone());
+        assert_eq!(pages(&loaded, shared), [2, 3]);
+        assert_eq!(loaded.bookmarks(shared)[0].hue, 77);
+        assert_eq!(loaded.document(shared), Some(custom()));
+        assert_eq!(pages(&loaded, other), [5]);
+        assert_eq!(
+            loaded.image_filters(),
+            ImageFilters { hide_small: false, group_repeats: false }
+        );
+
+        // What one has saved is no longer its to insist on.
+        b.remove_bookmark(shared, 3);
+        b.toggle_bookmark(shared, 3);
+        b.remove_bookmark(shared, 3);
+        b.save().unwrap();
+        a.toggle_bookmark(shared, 9);
+        a.save().unwrap();
+        assert_eq!(pages(&Store::load(file), shared), [2, 9]);
+    }
+
+    #[test]
+    fn viewers_saving_at_the_same_moment_lose_nothing() {
+        let directory = scratch("race");
+        let file = directory.join("documents.json");
+        std::thread::scope(|scope| {
+            for viewer in 0..4 {
+                let mut store = Store::load(file.clone());
+                scope.spawn(move || {
+                    for page in 0..10 {
+                        store.toggle_bookmark(Path::new(&format!("/docs/{viewer}.pdf")), page);
+                        store.save().unwrap();
+                    }
+                });
+            }
+        });
+        let loaded = Store::load(file);
+        for viewer in 0..4 {
+            let path = format!("/docs/{viewer}.pdf");
+            assert_eq!(pages(&loaded, Path::new(&path)), (0..10).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn only_the_first_viewer_writes_the_tabs() {
+        let directory = scratch("session");
+        let file = directory.join("documents.json");
+        let session = |path: &str| Session { tabs: vec![path.into()], active: Some(0) };
+        let mut first = Store::load(file.clone());
+        let mut second = Store::load(file.clone());
+        second.leave_session();
+        second.set_session(session("/docs/b.pdf"));
+        second.update(Path::new("/docs/b.pdf"), custom());
+        second.save().unwrap();
+        assert_eq!(Store::load(file.clone()).session(), Session::default());
+
+        first.set_session(session("/docs/a.pdf"));
+        first.save().unwrap();
+        second.toggle_bookmark(Path::new("/docs/b.pdf"), 2);
+        second.save().unwrap();
+        let loaded = Store::load(file);
+        assert_eq!(loaded.session(), session("/docs/a.pdf"));
+        assert_eq!(loaded.document(Path::new("/docs/b.pdf")), Some(custom()));
+    }
+
+    #[test]
+    fn an_open_document_keeps_the_view_its_window_shows() {
+        let directory = scratch("open");
+        let file = directory.join("documents.json");
+        let (open, closed) = (Path::new("/docs/a.pdf"), Path::new("/docs/b.pdf"));
+        let mut a = Store::load(file.clone());
+        a.set_session(Session { tabs: vec![open.into()], active: Some(0) });
+        a.record_open(open);
+        let mut b = Store::load(file.clone());
+        for path in [open, closed] {
+            b.update(path, custom());
+            b.toggle_bookmark(path, 4);
+        }
+        b.save().unwrap();
+        a.save().unwrap();
+
+        // A document not open here takes on what the other viewer saved, and
+        // the open one goes on as its window shows it.
+        assert_eq!(a.document(closed), Some(custom()));
+        assert_eq!(a.document(open), Some(ViewSettings::default()));
+        assert_eq!(pages(&a, open), Vec::<usize>::new());
+        // That is not a change of its own, so the file keeps the other's.
+        a.update(open, ViewSettings::default());
+        a.set_image_filters(ImageFilters { hide_small: false, group_repeats: false });
+        a.save().unwrap();
+        let loaded = Store::load(file);
+        assert_eq!(loaded.document(open), Some(custom()));
+        assert_eq!(pages(&loaded, open), [4]);
+    }
+
+    #[test]
+    fn a_file_replaced_since_it_was_loaded_is_not_overwritten() {
+        let directory = scratch("replaced");
+        let file = directory.join("documents.json");
+        let path = Path::new("/docs/a.pdf");
+        let mut store = Store::load(file.clone());
+        store.toggle_bookmark(path, 3);
+        store.save().unwrap();
+
+        // One garbled meanwhile is moved aside, and all that is remembered
+        // written in its place.
+        std::fs::write(&file, "{ not json").unwrap();
+        store.update(path, custom());
+        store.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.join("documents.json.bak")).unwrap(),
+            "{ not json"
+        );
+        assert_eq!(pages(&Store::load(file.clone()), path), [3]);
+
+        // One a newer version has written meanwhile is left alone.
+        let newer = r#"{"version": 99}"#;
+        std::fs::write(&file, newer).unwrap();
+        store.toggle_bookmark(path, 5);
+        store.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
     }
 
     #[test]
