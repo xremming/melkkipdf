@@ -2928,8 +2928,7 @@ impl Viewer {
         let search = self.search.borrow();
         let (start, end) = self.bounds(&search.index)?;
         let mut text = String::new();
-        for page in start.page..=end.page {
-            let page_text = &search.index[page];
+        for (page, page_text) in (start.page..).zip(&search.index[start.page..=end.page]) {
             let from = if page == start.page { start.byte } else { 0 };
             let to = if page == end.page { end.byte } else { page_text.len() };
             if page > start.page {
@@ -2973,8 +2972,7 @@ impl Viewer {
             let search = self.search.borrow();
             let mut areas: HashMap<usize, Vec<Highlight>> = HashMap::new();
             if let Some((start, end)) = self.bounds(&search.index) {
-                for page in start.page..=end.page {
-                    let page_text = &search.index[page];
+                for (page, page_text) in (start.page..).zip(&search.index[start.page..=end.page]) {
                     let from = if page == start.page { start.byte } else { 0 };
                     let to = if page == end.page { end.byte } else { page_text.len() };
                     let page_areas: Vec<Highlight> = page_text

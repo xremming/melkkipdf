@@ -162,7 +162,7 @@ impl Loaded {
         let rows = match self {
             // No length limit: a page runs to a few thousand characters, and
             // a chunk takes in parts of two more, well past the default.
-            Self::Static(model) => model.encode_with_args(texts, None, 64),
+            Self::Static(model) => model.encode_with_args(texts, None, 64, None),
             #[cfg(feature = "testing")]
             Self::Words => texts.iter().map(|text| words_vector(text)).collect(),
         };

@@ -6,7 +6,7 @@ edition = "2024"
 # org.freedesktop.Sdk.Extension.rust-stable for the runtime branch and so
 # can lag behind the toolchain pinned in mise.toml. Keep it at that version,
 # so clippy flags standard library APIs the Flatpak's Rust does not have yet.
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 description = "A fast, minimal PDF viewer, inspired by SumatraPDF."
 license = "AGPL-3.0-or-later"
 # Not on crates.io. Also what keeps the viewer out of its own list of
@@ -20,23 +20,23 @@ publish = false
 testing = ["dep:i-slint-backend-testing"]
 
 [dependencies]
-slint = { version = "1.18", features = ["unstable-winit-030"] }
+slint = { version = "1.19", features = ["unstable-winit-030"] }
 # The bundled fonts give MuPDF a font for every writing system and for
 # Chinese, Japanese and Korean. Without them it finds none for text a
 # document does not embed a font for, as in e-books and web pages, even on
 # macOS where the system has them, and that text is left out.
 mupdf = { version = "0.8", features = ["bundled-fonts"] }
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-dirs = "6"
-icu_casemap = "2.3"
-icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
-icu_properties = "2.3"
+dirs = "7"
+icu_casemap = "2.4"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = "2.4"
 # Slint gives the clipboard only to its own text fields, so copying goes
 # through arboard directly, which Slint's winit backend links anyway. The
 # image data feature is what puts a screenshot on the clipboard.
-arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # Addresses links point to outside the document go to whatever the system
 # opens them with. Inside the flatpak that is xdg-open, which the runtime
 # forwards to the portal, so the sandbox needs no permission for it.
@@ -44,14 +44,14 @@ open = "5"
 # Static embeddings for searching by meaning. The model is read from disk
 # only, as the flatpak has no network, and the tokenizer's regexes go through
 # fancy-regex rather than oniguruma, so the build stays pure Rust.
-model2vec-rs = { version = "0.3", default-features = false, features = ["local-only"] }
+model2vec-rs = { version = "0.6", default-features = false, features = ["local-only"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
-i-slint-backend-testing = { version = "1.18", optional = true }
+i-slint-backend-testing = { version = "1.19", optional = true }
 
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
 # The same protocol Slint's backend uses on Wayland; without it arboard
 # falls back to the X11 clipboard through XWayland, as Slint does.
-arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -66,7 +66,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 ] }
 
 [build-dependencies]
-slint-build = "1.18"
+slint-build = "1.19"
 
 # MuPDF is heavy to compile; optimize it even in debug builds so rendering
 # is usable while iterating on the viewer itself.
@@ -74,10 +74,10 @@ slint-build = "1.18"
 opt-level = 3
 
 [dev-dependencies]
-i-slint-backend-testing = "1.18"
+i-slint-backend-testing = "1.19"
 # How the tests send a pinch, which the public window events have no way to
 # carry. The same release as the one Slint pins, so the two are one crate.
-i-slint-core = { version = "1.18", default-features = false }
+i-slint-core = { version = "1.19", default-features = false }
 # The quantize_model example, which the flatpak and the macOS bundle run on
 # the embedding model they ship. The version model2vec-rs reads with.
 safetensors = "0.5"
