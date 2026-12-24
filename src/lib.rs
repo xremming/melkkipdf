@@ -1320,12 +1320,16 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     );
 
     #[cfg(target_os = "macos")]
-    macos::on_open_document({
-        let app = app.clone();
-        move |path| {
-            app.open(path);
-        }
-    });
+    macos::handle_app_events(
+        {
+            let app = app.clone();
+            move |path| app.open(path)
+        },
+        {
+            let app = app.clone();
+            move || app.quit()
+        },
+    );
 
     #[cfg(target_os = "macos")]
     window.on_text_input_changed({
