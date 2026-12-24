@@ -120,7 +120,9 @@ and about 500 MB. `mise run test:model` runs the tests that need it.
 
 Laid out as in Vim and zathura, so the viewer reads well from the keyboard
 alone. Ctrl is ⌘ on macOS, except in Ctrl+Tab and Ctrl+Shift+Tab, which are
-the same there, as ⌘+Tab switches between applications.
+the same there, as ⌘+Tab switches between applications. On a layout without
+Latin letters, such as a Cyrillic or Greek one, each letter is the key it is on
+a US keyboard.
 
 | Keys                                   | Action                                        |
 | -------------------------------------- | --------------------------------------------- |

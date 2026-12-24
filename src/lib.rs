@@ -13,6 +13,7 @@ mod clipboard;
 mod color;
 mod images;
 mod instance;
+mod keys;
 mod links;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -1348,17 +1349,34 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     // touch area under the pointer, which would leave it to whichever of the
     // window's many is there, while here one place sees it wherever it is.
     // Neither the press nor the release goes on to Slint, so nothing under
-    // the pointer takes it as the start of a drag.
+    // the pointer takes it as the start of a drag. And a key that types no
+    // Latin letter goes to Slint as the one a shortcut knows it by (see
+    // `keys`), in place of the press it stands for.
     window.window().on_winit_window_event({
         let app = Rc::downgrade(&app);
-        #[cfg(target_os = "macos")]
         let window = window.as_weak();
-        move |_, event| {
+        let mut command = false;
+        move |slint_window, event| {
             // AppKit takes the window for a text field each time it becomes
             // the active one, once this event is through.
             #[cfg(target_os = "macos")]
             if let winit::event::WindowEvent::Focused(true) = event {
                 let _ = window.upgrade_in_event_loop(|window| sync_text_input(&window));
+            }
+            match event {
+                winit::event::WindowEvent::ModifiersChanged(modifiers) => {
+                    command = keys::command_held(modifiers.state());
+                }
+                // A synthetic press is only a key found held as the window
+                // got the focus, which Slint ignores.
+                winit::event::WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                    let typing = window.upgrade().is_some_and(|w| w.get_text_input_active());
+                    if let Some(press) = keys::shortcut_press(event, command, typing) {
+                        slint_window.dispatch_event(press);
+                        return EventResult::PreventDefault;
+                    }
+                }
+                _ => {}
             }
             let Some(app) = app.upgrade() else {
                 return EventResult::Propagate;
