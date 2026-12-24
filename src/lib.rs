@@ -1009,6 +1009,13 @@ impl App {
     }
 }
 
+/// Tells macOS whether the cursor is in one of `window`'s text fields.
+#[cfg(target_os = "macos")]
+fn sync_text_input(window: &MainWindow) {
+    let active = window.get_text_input_active();
+    window.window().with_winit_window(|window| macos::text_input_changed(window, active));
+}
+
 /// Opens the window with the tabs left open last time plus one for each of
 /// `paths` (or an empty window with the open button when there are none) and
 /// runs the event loop until the window closes. When the viewer is already
@@ -1045,6 +1052,16 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    #[cfg(target_os = "macos")]
+    window.on_text_input_changed({
+        let window = window.as_weak();
+        move || {
+            if let Some(window) = window.upgrade() {
+                sync_text_input(&window);
+            }
+        }
+    });
+
     // Slint's own DropArea does not receive drops from other applications on
     // winit yet, so files dropped onto the window are taken from winit. The
     // mouse's back button is taken here too: Slint hands a button to the
@@ -1054,7 +1071,15 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
     // the pointer takes it as the start of a drag.
     window.window().on_winit_window_event({
         let app = Rc::downgrade(&app);
+        #[cfg(target_os = "macos")]
+        let window = window.as_weak();
         move |_, event| {
+            // AppKit takes the window for a text field each time it becomes
+            // the active one, once this event is through.
+            #[cfg(target_os = "macos")]
+            if let winit::event::WindowEvent::Focused(true) = event {
+                let _ = window.upgrade_in_event_loop(|window| sync_text_input(&window));
+            }
             let Some(app) = app.upgrade() else {
                 return EventResult::Propagate;
             };

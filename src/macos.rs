@@ -1,4 +1,6 @@
-//! Receives the documents macOS asks the app bundle to open.
+//! What the viewer has to tell macOS, or hear from it, that winit leaves out:
+//! the documents the app bundle is asked to open, and when nothing is being
+//! typed into.
 //!
 //! Finder, `open` and the Dock do not pass a document on the command line; they
 //! send an "open documents" Apple Event to the running app instead. winit does
@@ -9,10 +11,12 @@ use std::path::PathBuf;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::NSApplicationWillFinishLaunchingNotification;
+use objc2_app_kit::{NSApplicationWillFinishLaunchingNotification, NSTextInputContext, NSView};
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter,
 };
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::winit::window::Window;
 
 // Four-character codes from <CoreServices/AE/AppleEvents.h>. They are spelled
 // out here because the typed bindings for them would pull in the whole of
@@ -106,4 +110,36 @@ pub fn on_open_document(on_open: impl Fn(PathBuf) + 'static) {
     // Neither the notification centre nor the Apple Event Manager retains its
     // target, and the handler is needed for as long as the app runs.
     std::mem::forget(handler);
+}
+
+/// Tells macOS whether the cursor is in a text field of `window`.
+///
+/// winit's view is a text input client whether or not anything takes text, and
+/// `set_ime_allowed` does not tell AppKit when that changes. Left at that,
+/// macOS goes on showing its Caps Lock and input source indicators where the
+/// cursor last was, over the page once the field is gone.
+pub fn text_input_changed(window: &Window, active: bool) {
+    let mtm = MainThreadMarker::new().expect("must be called on the main thread");
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: The handle is of a live window, whose view it points to, and
+    // this is the main thread.
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    let Some(context) = view.inputContext() else {
+        return;
+    };
+    // Another window's context, such as the open dialog's, is not this one's
+    // to replace, and AppKit activates this one again with its window.
+    if NSTextInputContext::currentInputContext(mtm).as_deref() != Some(&*context) {
+        return;
+    }
+    if active {
+        context.activate();
+    } else {
+        context.deactivate();
+    }
 }

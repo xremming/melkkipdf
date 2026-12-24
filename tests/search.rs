@@ -264,6 +264,21 @@ fn ctrl_f_in_the_field_closes_the_sidebar() {
 }
 
 #[test]
+fn text_input_is_active_only_while_the_cursor_is_in_a_field() {
+    // What macOS is told, so its Caps Lock indicator leaves with the cursor.
+    let t = shown();
+    assert!(!t.window.get_text_input_active());
+    press(&t, "f", true);
+    assert!(t.window.get_text_input_active());
+    press(&t, "f", true);
+    assert!(!t.window.get_text_input_active(), "closing the sidebar left the field active");
+
+    press(&t, "f", true);
+    press(&t, Key::Escape, false);
+    assert!(!t.window.get_text_input_active(), "Esc left the field active");
+}
+
+#[test]
 fn ctrl_f_selects_the_query_so_typing_replaces_it() {
     let t = shown();
     press(&t, "f", true);

@@ -1206,6 +1206,12 @@ export component MainWindow inherits Window {
     changed view-w => { root.viewport-resized(root.view-w, root.view-h); }
     changed view-h => { root.viewport-resized(root.view-w, root.view-h); }
 
+    // Whether the cursor is in a text field, for macOS to be told (see
+    // `text_input_changed` in macos.rs).
+    out property <bool> text-input-active: TextInputInterface.text-input-focused;
+    callback text-input-changed();
+    changed text-input-active => { root.text-input-changed(); }
+
     key-handler := FocusScope {
         key-pressed(event) => {
             // ? and F1 show the help, and Esc or either key puts it away.
