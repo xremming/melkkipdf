@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Embedded, Scratch, write_image_pdf};
+use common::{Embedded, Scratch, stream_object, write_image_pdf, write_raw_pdf};
 use melkkipdf::testing::{Area, Harness, ImageRowView, Screenshot, Tabs, ThumbRequest};
 use slint::{ComponentHandle, Model};
 
@@ -240,4 +240,60 @@ fn an_image_drawn_only_to_mask_another_is_not_listed() {
     t.viewer(0).copy_image(1);
     t.finish_screenshot();
     assert_eq!(t.copied_image(), Some((33, 33)));
+}
+
+/// Tagged and layered documents hand the text of their marked content to
+/// the device that looks for the images, and what MuPDF makes of a stray
+/// byte in it is not always UTF-8. That must not take the app down.
+#[test]
+fn marked_content_that_is_not_text_does_not_hide_the_images() {
+    let directory = Scratch::new("images-marked");
+    let path = directory.join("tagged.pdf");
+    let image = "q 100 0 0 100 72 600 cm /Im0 Do Q";
+    let contents = [
+        // A soft hyphen in PDF's own encoding, a null and half of a pair.
+        format!("/Span << /ActualText <AD> >> BDC {image} EMC"),
+        format!("/Span << /ActualText <FEFF0000> >> BDC {image} EMC"),
+        format!("/Span << /ActualText <FEFFD835> >> BDC {image} EMC"),
+        // A layer with the null in its name.
+        format!("/OC /Layer BDC {image} EMC"),
+        // A heading whose tag is a name in Latin-1.
+        format!("/H1 << /MCID 0 >> BDC {image} EMC"),
+    ];
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> \
+         /StructTreeRoot 4 0 R >>"
+            .into(),
+        String::new(), // The pages object, filled in once the pages exist.
+        "<< /Type /XObject /Subtype /Image /Width 40 /Height 40 /ColorSpace /DeviceGray \
+         /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 401 >>\nstream\n"
+            .to_owned()
+            + &"55".repeat(200)
+            + ">\nendstream",
+        "<< /Type /StructTreeRoot /K 5 0 R /RoleMap << /#DCberschrift /H1 >> \
+         /ParentTree << /Nums [0 [5 0 R]] >> >>"
+            .into(),
+        "<< /Type /StructElem /S /#DCberschrift /P 4 0 R /K 0 >>".into(),
+    ];
+    let mut kids = String::new();
+    for content in &contents {
+        objects.push(stream_object(content));
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /StructParents 0 \
+             /Resources << /XObject << /Im0 3 0 R >> \
+             /Properties << /Layer << /Type /OCG /Name <FEFF0000> >> >> >> \
+             /Contents {} 0 R >>",
+            objects.len()
+        ));
+        kids.push_str(&format!("{} 0 R ", objects.len()));
+    }
+    objects[1] = format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", contents.len());
+    write_raw_pdf(&path, &objects);
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    t.finish_cataloguing();
+    t.set_image_filters(false, false);
+    let pages: Vec<i32> = t.image_rows().iter().map(|row| row.0).collect();
+    assert_eq!(pages, [0, 1, 2, 3, 4]);
 }

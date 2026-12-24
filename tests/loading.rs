@@ -6,8 +6,35 @@
 
 mod common;
 
-use common::{Scratch, write_pdf};
+use std::path::Path;
+
+use common::{Scratch, write_pdf, write_raw_pdf};
 use melkkipdf::testing::Tabs;
+use slint::Model;
+
+/// Writes a PDF of two blank pages, objects 3 and 4, with the outline
+/// `entries`, dictionaries numbered from 6 on without their brackets.
+fn write_outlined_pdf(path: &Path, entries: &[&str]) {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>";
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page.into(),
+        page.into(),
+        "<< /Type /Outlines /First 6 0 R >>".into(),
+    ];
+    objects.extend(entries.iter().map(|entry| format!("<< {entry} >>")));
+    write_raw_pdf(path, &objects);
+}
+
+/// The outline shown, as each entry's title, 0-based page and depth.
+fn outline(t: &Tabs) -> Vec<(String, i32, i32)> {
+    t.window
+        .get_outline()
+        .iter()
+        .map(|entry| (entry.title.into(), entry.page, entry.depth))
+        .collect()
+}
 
 #[test]
 fn a_loading_document_has_its_tab_at_once() {
@@ -63,4 +90,19 @@ fn opening_a_loading_document_again_shows_its_tab() {
     assert_eq!(t.active_tab(), 0);
     t.finish_loading();
     assert_eq!(t.window.get_page_count(), 2);
+}
+
+/// MuPDF leaves the title of an entry without one null, which its bindings
+/// read all the same.
+#[test]
+fn an_outline_entry_without_a_title_does_not_crash() {
+    let directory = Scratch::new("untitled");
+    let path = directory.join("a.pdf");
+    let entries =
+        ["/Parent 5 0 R /Next 7 0 R /Dest [3 0 R /Fit]", "/Title (Two) /Dest [4 0 R /Fit]"];
+    write_outlined_pdf(&path, &entries);
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    assert_eq!(outline(&t), [("".into(), 0, 0), ("Two".into(), 1, 0)]);
 }

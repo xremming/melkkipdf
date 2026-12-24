@@ -1147,9 +1147,9 @@ unsafe extern "C" fn begin_layer<D: NativeDevice>(
 ) {
     unsafe {
         with_rust_device::<D, _>(dev, |dev| {
-            let name = CStr::from_ptr(layer_name).to_str().unwrap();
+            let name = CStr::from_ptr(layer_name).to_string_lossy();
 
-            dev.begin_layer(name);
+            dev.begin_layer(&name);
         });
     }
 }
@@ -1172,9 +1172,9 @@ unsafe extern "C" fn begin_structure<D: NativeDevice>(
     unsafe {
         with_rust_device::<D, _>(dev, |dev| {
             let standard = Structure::try_from(standard as i32).unwrap();
-            let raw = CStr::from_ptr(raw).to_str().unwrap();
+            let raw = CStr::from_ptr(raw).to_string_lossy();
 
-            dev.begin_structure(standard, raw, idx as i32);
+            dev.begin_structure(standard, &raw, idx as i32);
         });
     }
 }
@@ -1196,9 +1196,9 @@ unsafe extern "C" fn begin_metatext<D: NativeDevice>(
     unsafe {
         with_rust_device::<D, _>(dev, |dev| {
             let meta = Metatext::try_from(meta).unwrap();
-            let text = CStr::from_ptr(text).to_str().unwrap();
+            let text = CStr::from_ptr(text).to_string_lossy();
 
-            dev.begin_metatext(meta, text);
+            dev.begin_metatext(meta, &text);
         });
     }
 }

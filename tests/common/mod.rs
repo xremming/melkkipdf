@@ -125,9 +125,21 @@ pub fn write_linked_pdf(path: &Path, pages: &[&[&str]], links: &[Vec<String>]) {
             stream.push_str(&format!(" ({text}) Tj"));
         }
         stream.push_str(" ET");
-        objects.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        objects.push(stream_object(&stream));
     }
 
+    write_raw_pdf(path, &objects);
+}
+
+/// A stream holding `content`, as an object for [`write_raw_pdf`].
+pub fn stream_object(content: &str) -> String {
+    format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+}
+
+/// Writes a PDF of `objects`, given as PDF syntax and numbered from 1, the
+/// first of them its catalog. It is written as it is, however wrong, so a
+/// test can give it whatever a careless generator might.
+pub fn write_raw_pdf(path: &Path, objects: &[String]) {
     let mut pdf = String::from("%PDF-1.4\n");
     let mut offsets = Vec::new();
     for (index, object) in objects.iter().enumerate() {
