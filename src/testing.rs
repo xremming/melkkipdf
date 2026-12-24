@@ -445,6 +445,8 @@ pub struct Tabs {
     app: Rc<App>,
     // Kept so each document's render requests have a live receiver.
     receivers: RefCell<Vec<(Receiver<WorkerMessage>, Receiver<ThumbRequest>)>>,
+    // The fingers on the touchscreen (see [`Tabs::follow_touch`]).
+    fingers: RefCell<Vec<i32>>,
 }
 
 impl Default for Tabs {
@@ -478,7 +480,13 @@ impl Tabs {
     fn with_store_and_model(store: Store, model: EmbeddingModel) -> Self {
         let window = new_window();
         let app = App::new(&window, store, Clipboard::detached(), Opener::detached(), model);
-        Self { window, app, receivers: RefCell::new(Vec::new()) }
+        Self { window, app, receivers: RefCell::new(Vec::new()), fingers: RefCell::default() }
+    }
+
+    /// Reports `finger` of a touchscreen to the window as winit does, ahead of
+    /// Slint.
+    pub fn follow_touch(&self, finger: i32, phase: slint::winit_030::winit::event::TouchPhase) {
+        crate::follow_touch(&self.window, &mut self.fingers.borrow_mut(), finger, phase);
     }
 
     /// Opens a document of `count` pages named `title` in a new tab, as opening

@@ -159,6 +159,36 @@ fn a_pinch_takes_no_screenshot() {
 }
 
 #[test]
+fn a_touch_that_is_no_tap_takes_no_screenshot() {
+    for continuous in [false, true] {
+        let t = shown(continuous);
+        let place = pointer::on_top_page(&t, 100.0, 100.0);
+        let below = (place.0, place.1 + 200.0);
+        // Taken by the system, and two fingers that lift again.
+        touch(&t, 0, place, TouchPhase::Started);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Cancelled);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Started);
+        pointer::pump(&t);
+        touch(&t, 1, below, TouchPhase::Started);
+        touch(&t, 1, below, TouchPhase::Ended);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Ended);
+        pointer::pump(&t);
+        assert!(t.take_screenshot_requests().is_empty());
+        let mode = t.window.global::<melkkipdf::testing::Screenshot>();
+        assert!(!mode.get_dragging(), "the outline is still there");
+        assert!(mode.get_active(), "the mode ended without a shot");
+
+        touch(&t, 0, place, TouchPhase::Started);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Ended);
+        assert_eq!(t.take_screenshot_requests().len(), 1, "the next tap took no screenshot");
+    }
+}
+
+#[test]
 fn a_pinch_on_the_trackpad_does_not_end_a_drag() {
     for continuous in [false, true] {
         let t = shown(continuous);

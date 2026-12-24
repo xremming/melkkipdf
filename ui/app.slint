@@ -39,10 +39,40 @@ export global Screenshot {
 global PagePress {
     in-out property <bool> held;
     // The finger that pressed, or 0 for the mouse.
-    in-out property <int> finger;
+    property <int> finger;
     // Whether the drag goes on without the page, which has lost the pointer
     // while the button is still held (see `held` in the window).
     in-out property <bool> handed-over;
+    // Whether the touch going on is no longer one to act on: a second finger
+    // has landed, or the system has taken it for a gesture of its own. Slint
+    // still reports a press after either, of the finger left once another
+    // lifts, or one the list held back to see whether it scrolls instead.
+    property <bool> touch-spent;
+
+    public function finger-landed(alone: bool) {
+        root.touch-spent = !alone;
+    }
+    public function finger-taken() {
+        root.touch-spent = true;
+        root.held = false;
+    }
+
+    // `with` pressed, 0 for the mouse. Returns whether to act on it.
+    public function press(with: int) -> bool {
+        root.finger = with;
+        root.held = with == 0 || !root.touch-spent;
+        root.handed-over = false;
+        return root.held;
+    }
+
+    // `with` let go. Returns whether that ends the press. A second finger
+    // landing has Slint let go of the first, which has not lifted, with the
+    // id of the second.
+    public function release(with: int) -> bool {
+        let ends = root.held && with == root.finger;
+        root.held = false;
+        return ends;
+    }
 }
 
 // An area of a page to highlight, such as a search hit, in points from the
@@ -302,16 +332,12 @@ component PageImageView inherits Rectangle {
             : (root.link-hovered ? MouseCursor.pointer : MouseCursor.default);
         pointer-event(event) => {
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                PagePress.held = true;
-                PagePress.finger = event.touch-finger-id;
-                PagePress.handed-over = false;
-                root.select-from(entry.page, self.mouse-x / (root.density * 1px), self.mouse-y / (root.density * 1px));
+                if (PagePress.press(event.touch-finger-id)) {
+                    root.select-from(entry.page, self.mouse-x / (root.density * 1px), self.mouse-y / (root.density * 1px));
+                }
             }
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
-                PagePress.held = false;
-                // A second finger landing, as for a pinch, ends the press of
-                // the first, which has not let go.
-                if (event.touch-finger-id == PagePress.finger) {
+                if (PagePress.release(event.touch-finger-id)) {
                     root.select-done();
                 } else {
                     root.select-cancel();
@@ -1244,6 +1270,14 @@ export component MainWindow inherits Window {
     callback copy-selection();
     callback clear-selection();
     callback select-all();
+    // A finger lands, alone on the screen or not, or the system takes the
+    // touch for a gesture of its own, both told before Slint itself hears of
+    // it: it passes the latter on as the finger lifting, like that of a tap.
+    public function finger-landed(alone: bool) { PagePress.finger-landed(alone); }
+    public function finger-taken() {
+        PagePress.finger-taken();
+        root.select-cancel();
+    }
     // A press on a page starts a selection, or a screenshot while that mode
     // is on, and hands the keys back to the document from the search field
     // the way a click on the view does.
@@ -2920,15 +2954,18 @@ export component MainWindow inherits Window {
                 PagePress.handed-over = event.touch-finger-id == 0;
                 self.drag();
             }
-            // A press means the release was lost, so it ends the drag too.
-            if (event.button == PointerEventButton.left && event.kind != PointerEventKind.move) {
-                PagePress.held = false;
-                if (event.kind == PointerEventKind.up && event.touch-finger-id == PagePress.finger) {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                if (PagePress.release(event.touch-finger-id)) {
                     self.drag();
                     root.select-done();
                 } else {
                     root.select-cancel();
                 }
+            }
+            // A press means the release was lost, so it ends the drag too.
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                PagePress.held = false;
+                root.select-cancel();
             }
         }
         scroll-event(event) => {

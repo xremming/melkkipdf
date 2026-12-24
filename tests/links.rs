@@ -188,6 +188,128 @@ fn a_pinch_with_a_finger_on_a_link_does_not_follow_it() {
     }
 }
 
+/// Asserts that no link was followed, and that the next tap on `link`
+/// follows it, once.
+#[track_caller]
+fn assert_the_next_tap_is_the_first(t: &Tabs, link: (f32, f32), context: &str) {
+    pointer::pump(t);
+    assert!(t.opened().is_empty(), "{context}: followed the link");
+    touch(t, 0, link, TouchPhase::Started);
+    touch(t, 0, link, TouchPhase::Ended);
+    pointer::pump(t);
+    assert_eq!(t.opened().len(), 1, "{context}: the next tap did not follow the link");
+}
+
+#[test]
+fn several_fingers_on_a_link_do_not_follow_it() {
+    use TouchPhase::{Cancelled, Ended, Moved, Started};
+    // The second finger lands 200 pixels below the first, and the third
+    // another 200, or on the toolbar, and each moves by so much.
+    type Steps = &'static [(i32, f32, TouchPhase)];
+    let touches: [(&str, Steps); 8] = [
+        ("the second lifts first", &[(1, 0.0, Ended), (0, 0.0, Ended)]),
+        ("the first lifts first", &[(0, 0.0, Ended), (1, 0.0, Ended)]),
+        ("both are taken", &[(1, 0.0, Cancelled), (0, 0.0, Cancelled)]),
+        (
+            "a pinch",
+            &[
+                (1, 40.0, Moved),
+                (1, 20.0, Moved),
+                (1, 0.0, Moved),
+                (1, 0.0, Ended),
+                (0, 0.0, Ended),
+            ],
+        ),
+        (
+            "a pinch, the first lifting first",
+            &[
+                (1, 40.0, Moved),
+                (1, 20.0, Moved),
+                (1, 0.0, Moved),
+                (0, 0.0, Ended),
+                (1, 0.0, Ended),
+            ],
+        ),
+        (
+            "a pinch that is taken",
+            &[(1, 40.0, Moved), (1, 0.0, Moved), (0, 0.0, Cancelled), (1, 0.0, Cancelled)],
+        ),
+        ("a third finger", &[(2, 0.0, Started), (1, 0.0, Ended), (0, 0.0, Ended), (2, 0.0, Ended)]),
+        (
+            "a second lands again",
+            &[(1, 0.0, Ended), (1, 0.0, Started), (0, 0.0, Ended), (1, 0.0, Ended)],
+        ),
+    ];
+    for (name, steps) in touches {
+        // With the press passed on by the list or still held back by it, and
+        // with time between the steps or none.
+        for (continuous, wait, pause) in [
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ] {
+            let context = format!("{name}, continuous: {continuous}, {wait}, {pause}");
+            let (t, (x, y)) = shown_link(continuous);
+            // Every finger is on the link.
+            let mut link = t.viewer(0).page_links(0).remove(0);
+            link.area = Area { x: 0.0, y: 0.0, width: 600.0, height: 800.0 };
+            t.viewer(0).set_links(vec![vec![link], vec![], vec![]]);
+            let place = |finger: i32, moved: f32| (x, y + finger as f32 * 200.0 + moved);
+            touch(&t, 0, place(0, 0.0), Started);
+            if wait {
+                pointer::pump(&t);
+            }
+            touch(&t, 1, place(1, 0.0), Started);
+            for (finger, moved, phase) in steps {
+                if pause {
+                    pointer::pump(&t);
+                }
+                touch(&t, *finger, place(*finger, *moved), *phase);
+            }
+            assert_the_next_tap_is_the_first(&t, (x, y), &context);
+        }
+    }
+}
+
+#[test]
+fn a_finger_beside_the_document_keeps_the_other_from_tapping() {
+    for continuous in [false, true] {
+        let (t, link) = shown_link(continuous);
+        touch(&t, 0, (500.0, 5.0), TouchPhase::Started);
+        touch(&t, 1, link, TouchPhase::Started);
+        touch(&t, 0, (500.0, 5.0), TouchPhase::Ended);
+        touch(&t, 1, link, TouchPhase::Ended);
+        assert_the_next_tap_is_the_first(&t, link, &format!("continuous: {continuous}"));
+    }
+}
+
+#[test]
+fn a_touch_the_system_takes_does_not_follow_a_link() {
+    for (continuous, wait) in [(false, true), (true, true), (true, false)] {
+        let (t, link) = shown_link(continuous);
+        touch(&t, 0, link, TouchPhase::Started);
+        if wait {
+            pointer::pump(&t);
+        }
+        touch(&t, 0, link, TouchPhase::Cancelled);
+        assert_the_next_tap_is_the_first(&t, link, &format!("continuous: {continuous}, {wait}"));
+    }
+}
+
+#[test]
+fn a_finger_that_never_lifts_does_not_keep_later_ones_from_tapping() {
+    // Wayland says nothing of the fingers on a touchscreen that goes away, and
+    // counts them from the start again on the next.
+    for continuous in [false, true] {
+        let (t, link) = shown_link(continuous);
+        touch(&t, 0, link, TouchPhase::Started);
+        pointer::pump(&t);
+        assert_the_next_tap_is_the_first(&t, link, &format!("continuous: {continuous}"));
+    }
+}
+
 #[test]
 fn a_press_on_a_link_taken_away_does_not_follow_it() {
     let (t, link) = shown_link(false);

@@ -1349,13 +1349,15 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     // touch area under the pointer, which would leave it to whichever of the
     // window's many is there, while here one place sees it wherever it is.
     // Neither the press nor the release goes on to Slint, so nothing under
-    // the pointer takes it as the start of a drag. And a key that types no
-    // Latin letter goes to Slint as the one a shortcut knows it by (see
-    // `keys`), in place of the press it stands for.
+    // the pointer takes it as the start of a drag. A key that types no Latin
+    // letter goes to Slint as the one a shortcut knows it by (see `keys`), in
+    // place of the press it stands for. And only winit tells how many
+    // fingers there are, and a touch the system took away from a tap.
     window.window().on_winit_window_event({
         let app = Rc::downgrade(&app);
         let window = window.as_weak();
         let mut command = false;
+        let mut fingers = Vec::new();
         move |slint_window, event| {
             // AppKit takes the window for a text field each time it becomes
             // the active one, once this event is through.
@@ -1374,6 +1376,12 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
                     if let Some(press) = keys::shortcut_press(event, command, typing) {
                         slint_window.dispatch_event(press);
                         return EventResult::PreventDefault;
+                    }
+                }
+                winit::event::WindowEvent::Touch(touch) => {
+                    if let Some(window) = window.upgrade() {
+                        let finger = (touch.device_id, touch.id);
+                        follow_touch(&window, &mut fingers, finger, touch.phase);
                     }
                 }
                 _ => {}
@@ -1433,6 +1441,33 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     // Losing the display ends the loop with an error, but is no crash either.
     app.quit();
     Ok(closed?)
+}
+
+/// Tells the window what a finger did, before Slint hears of it. Slint says
+/// neither how many there are nor that the system took a touch away, which it
+/// reports as the finger lifting, and so as a tap on the link under it.
+///
+/// `fingers` are the ones on the screen, wherever in the window they landed.
+/// They are kept by what winit calls them rather than counted, because it does
+/// not say that a finger lifted when the touchscreen itself went away, and a
+/// count would never come down to none again.
+fn follow_touch<Finger: PartialEq>(
+    window: &MainWindow,
+    fingers: &mut Vec<Finger>,
+    finger: Finger,
+    phase: winit::event::TouchPhase,
+) {
+    if phase != winit::event::TouchPhase::Moved {
+        fingers.retain(|other| *other != finger);
+    }
+    match phase {
+        winit::event::TouchPhase::Started => {
+            window.invoke_finger_landed(fingers.is_empty());
+            fingers.push(finger);
+        }
+        winit::event::TouchPhase::Cancelled => window.invoke_finger_taken(),
+        winit::event::TouchPhase::Moved | winit::event::TouchPhase::Ended => {}
+    }
 }
 
 /// What the tab of the document at `path` is called: its file name.
@@ -1755,9 +1790,6 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<App>) {
             let capturing = window.upgrade().is_some_and(|w| w.global::<Screenshot>().get_active());
             if let Some(page) = index(page) {
                 app.with_viewer(|v| {
-                    if v.pinch_lifting() {
-                        return;
-                    }
                     if capturing { v.capture_from(page, x, y) } else { v.select_from(page, x, y) }
                 });
             }

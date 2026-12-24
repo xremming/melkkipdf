@@ -10,6 +10,7 @@ use i_slint_core::lengths::logical_point_from_api;
 use i_slint_core::platform::InternalEvent;
 use melkkipdf::testing::Tabs;
 use slint::platform::{PointerEventButton, WindowEvent};
+use slint::winit_030::winit;
 use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 
 /// Shows `t`'s window at a size that fits a page across, with the sidebar
@@ -90,8 +91,18 @@ pub fn pinch(t: &Tabs, (x, y): (f32, f32)) {
     }
 }
 
-/// Finger `id` lands, moves or lifts at a point of the window.
+/// Finger `id` lands, moves or lifts at a point of the window, or is taken by
+/// the system. The app hears of it from winit before Slint does.
 pub fn touch(t: &Tabs, id: i32, (x, y): (f32, f32), phase: TouchPhase) {
+    t.follow_touch(
+        id,
+        match phase {
+            TouchPhase::Started => winit::event::TouchPhase::Started,
+            TouchPhase::Moved => winit::event::TouchPhase::Moved,
+            TouchPhase::Ended => winit::event::TouchPhase::Ended,
+            TouchPhase::Cancelled => winit::event::TouchPhase::Cancelled,
+        },
+    );
     t.window.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {
         id,
         position: logical_point_from_api(LogicalPosition::new(x, y)),

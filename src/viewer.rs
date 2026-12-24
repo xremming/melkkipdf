@@ -221,10 +221,6 @@ const FLIP_OVERSCROLL: f32 = 60.0;
 /// How long after a click another on the same place counts as the next of
 /// a double or triple click.
 const MULTI_CLICK: Duration = Duration::from_millis(400);
-/// How long after a pinch a press is still the finger it left on the screen.
-/// The press comes as the pinch ends, but the continuous list holds it back
-/// for 100 ms to see whether it scrolls instead.
-const PINCH_LIFT: Duration = Duration::from_millis(200);
 /// How often a drag held past the top or bottom of the view scrolls it, and
 /// the most it scrolls each time in logical pixels. The further past the
 /// edge the pointer is, up to that, the faster it goes.
@@ -988,8 +984,6 @@ pub struct Viewer {
     /// Runs while a drag is held past the top or bottom of the view, scrolling
     /// it every [`DRAG_SCROLL_INTERVAL`].
     drag_scroll: Timer,
-    /// When the last pinch ended (see [`Viewer::pinch_lifting`]).
-    pinch_ended_at: Cell<Option<Instant>>,
     /// The drag taking a screenshot, while one goes on.
     capture: RefCell<Option<Capture>>,
 }
@@ -1072,7 +1066,6 @@ impl Viewer {
             wheel_scrolling: Timer::default(),
             selection: RefCell::new(SelectionState::default()),
             drag_scroll: Timer::default(),
-            pinch_ended_at: Cell::new(None),
             capture: RefCell::new(None),
         });
 
@@ -1384,17 +1377,9 @@ impl Viewer {
     /// the pages are rendered for now.
     pub fn pinch_ended(&self) {
         if self.inner.borrow_mut().pinch_from.take().is_some() {
-            self.pinch_ended_at.set(Some(Instant::now()));
             self.resize_timer.stop();
             self.rerender_view();
         }
-    }
-
-    /// Whether a press now is the finger a pinch left on the screen: once the
-    /// other lifts, Slint reports the one still down as pressed anew, which
-    /// is no tap on what happens to be under it.
-    pub fn pinch_lifting(&self) -> bool {
-        self.pinch_ended_at.get().is_some_and(|at| at.elapsed() < PINCH_LIFT)
     }
 
     pub fn fit_width(&self) {
