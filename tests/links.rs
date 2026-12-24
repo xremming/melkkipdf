@@ -7,7 +7,9 @@
 
 mod common;
 
+use common::pointer::{self, touch};
 use common::{Scratch, broken_link, link_to_page, link_to_uri, page_object, write_linked_pdf};
+use i_slint_core::input::TouchPhase;
 use melkkipdf::testing::{Area, Harness, LinkTarget, PageLink, Tabs};
 
 /// Where the harness's text sits on a page: lines start 72pt from the top,
@@ -128,6 +130,74 @@ fn a_press_on_a_link_given_up_is_not_followed_by_a_later_click() {
     viewer.select_from(0, on_x, on_y);
     viewer.select_from(0, beside_x, beside_y);
     assert!(viewer.select_done().is_none(), "a click beside the link followed it");
+}
+
+/// A shown window with a web link on the first page, and where in the window
+/// the link is.
+fn shown_link(continuous: bool) -> (Tabs, (f32, f32)) {
+    let t = Tabs::new();
+    t.open("a.pdf", 3);
+    pointer::show(&t);
+    t.viewer(0).set_continuous(continuous);
+    pointer::pump(&t);
+    let link = link_over(0, 5, 7, LinkTarget::Uri("https://example.com/".into()));
+    t.viewer(0).set_links(vec![vec![link], vec![], vec![]]);
+    let (x, y) = at(0, 8);
+    let place = pointer::on_top_page(&t, x, y);
+    (t, place)
+}
+
+#[test]
+fn a_tap_on_a_link_follows_it() {
+    for continuous in [false, true] {
+        let (t, link) = shown_link(continuous);
+        touch(&t, 0, link, TouchPhase::Started);
+        pointer::pump(&t);
+        touch(&t, 0, link, TouchPhase::Ended);
+        assert_eq!(t.opened().len(), 1, "continuous: {continuous}");
+    }
+}
+
+#[test]
+fn a_pinch_with_a_finger_on_a_link_does_not_follow_it() {
+    // The second finger lands after the list has passed the first one's
+    // press on to the page, or before it.
+    for (continuous, wait) in [(false, true), (true, true), (true, false)] {
+        let (t, (x, y)) = shown_link(continuous);
+        touch(&t, 0, (x, y), TouchPhase::Started);
+        if wait {
+            pointer::pump(&t);
+        }
+        touch(&t, 1, (x, y + 200.0), TouchPhase::Started);
+        assert!(t.opened().is_empty(), "the second finger followed the link");
+        let zoom = t.viewer(0).settings().zoom;
+        for step in 1..5 {
+            touch(&t, 1, (x, y + 200.0 + step as f32 * 20.0), TouchPhase::Moved);
+        }
+        assert!(t.viewer(0).settings().zoom > zoom, "the pinch did not zoom");
+
+        // The finger still down once the other lifts is no tap either. The
+        // pinch moved the link, so one over the whole page stands in for it.
+        let mut link = t.viewer(0).page_links(0).remove(0);
+        link.area = Area { x: 0.0, y: 0.0, width: 600.0, height: 800.0 };
+        t.viewer(0).set_links(vec![vec![link], vec![], vec![]]);
+        touch(&t, 1, (x, y + 280.0), TouchPhase::Ended);
+        touch(&t, 0, (x, y), TouchPhase::Ended);
+        pointer::pump(&t);
+        assert!(t.opened().is_empty(), "the last finger followed the link");
+    }
+}
+
+#[test]
+fn a_press_on_a_link_taken_away_does_not_follow_it() {
+    let (t, link) = shown_link(false);
+    pointer::press(&t, link);
+    pointer::cancel(&t);
+    assert!(t.opened().is_empty());
+    // The next click there does.
+    pointer::press(&t, link);
+    pointer::release(&t, link);
+    assert_eq!(t.opened().len(), 1);
 }
 
 /// The links in a file: a page's own `/Rect` and `/Dest` are in PDF user

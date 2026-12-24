@@ -34,6 +34,12 @@ export global Screenshot {
     in-out property <float> height;
 }
 
+// The press on a page the drag going on began with.
+global PagePress {
+    // The finger that pressed, or 0 for the mouse.
+    in-out property <int> finger;
+}
+
 // An area of a page to highlight, such as a search hit, in points from the
 // page's top-left corner. `current` marks the hit the reader is on.
 export struct Highlight {
@@ -196,6 +202,8 @@ component PageImageView inherits Rectangle {
     callback select-from(/* page */ int, /* x-pt */ float, /* y-pt */ float);
     callback select-to(int, float, float);
     callback select-done();
+    // The press was taken away by another gesture rather than let go of.
+    callback select-cancel();
     // The pointer moved over the page without a button held, to a point in
     // points from its corner, or left the page.
     callback hover(int, float, float);
@@ -290,13 +298,20 @@ component PageImageView inherits Rectangle {
             : (root.link-hovered ? MouseCursor.pointer : MouseCursor.default);
         pointer-event(event) => {
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                PagePress.finger = event.touch-finger-id;
                 root.select-from(entry.page, self.mouse-x / (root.density * 1px), self.mouse-y / (root.density * 1px));
             }
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
-                root.select-done();
+                // A second finger landing, as for a pinch, ends the press of
+                // the first, which has not let go.
+                if (event.touch-finger-id == PagePress.finger) {
+                    root.select-done();
+                } else {
+                    root.select-cancel();
+                }
             }
             if (event.kind == PointerEventKind.cancel) {
-                root.select-done();
+                root.select-cancel();
             }
             if (event.kind == PointerEventKind.move && !self.pressed) {
                 root.hover(entry.page, self.mouse-x / (root.density * 1px), self.mouse-y / (root.density * 1px));
@@ -407,6 +422,7 @@ component PageRowView inherits Rectangle {
     callback select-from(int, float, float);
     callback select-to(int, float, float);
     callback select-done();
+    callback select-cancel();
     // The pointer moved over the page without a button held, to a point in
     // points from its corner, or left the page.
     callback hover(int, float, float);
@@ -431,6 +447,7 @@ component PageRowView inherits Rectangle {
                 select-from(page, x, y) => { root.select-from(page, x, y); }
                 select-to(page, x, y) => { root.select-to(page, x, y); }
                 select-done => { root.select-done(); }
+                select-cancel => { root.select-cancel(); }
                 hover(page, x, y) => { root.hover(page, x, y); }
                 unhover => { root.unhover(); }
                 link-hovered: root.link-hovered;
@@ -447,6 +464,7 @@ component PageRowView inherits Rectangle {
                 select-from(page, x, y) => { root.select-from(page, x, y); }
                 select-to(page, x, y) => { root.select-to(page, x, y); }
                 select-done => { root.select-done(); }
+                select-cancel => { root.select-cancel(); }
                 hover(page, x, y) => { root.hover(page, x, y); }
                 unhover => { root.unhover(); }
                 link-hovered: root.link-hovered;
@@ -1159,12 +1177,13 @@ export component MainWindow inherits Window {
 
     // Selecting text: the reader pressed on a 0-based page at a point in
     // points from its corner, dragged to a point measured from that same
-    // page, and let go; the wheel turned during the drag (delta-x, delta-y,
-    // shift); and the selection is to be copied, cleared, or made the whole
-    // document.
+    // page, and let go, or had the press taken away by another gesture; the
+    // wheel turned during the drag (delta-x, delta-y, shift); and the
+    // selection is to be copied, cleared, or made the whole document.
     callback select-from(int, float, float);
     callback select-to(int, float, float);
     callback select-done();
+    callback select-cancel();
     // The pointer over a page at a point in points from its corner, or
     // gone from the page, for Rust to say whether a link is under it.
     callback hover-page(int, float, float);
@@ -2069,6 +2088,7 @@ export component MainWindow inherits Window {
                                 select-from(page, x, y) => { root.page-pressed(page, x, y); }
                                 select-to(page, x, y) => { root.select-to(page, x, y); }
                                 select-done => { root.select-done(); }
+                                select-cancel => { root.select-cancel(); }
                                 hover(page, x, y) => { root.hover-page(page, x, y); }
                                 unhover => { root.leave-page(); }
                                 link-hovered: root.link-under-pointer;
@@ -2106,6 +2126,7 @@ export component MainWindow inherits Window {
                                             select-from(page, x, y) => { root.page-pressed(page, x, y); }
                                             select-to(page, x, y) => { root.select-to(page, x, y); }
                                             select-done => { root.select-done(); }
+                                            select-cancel => { root.select-cancel(); }
                                             hover(page, x, y) => { root.hover-page(page, x, y); }
                                             unhover => { root.leave-page(); }
                                             link-hovered: root.link-under-pointer;
@@ -2119,6 +2140,7 @@ export component MainWindow inherits Window {
                                             select-from(page, x, y) => { root.page-pressed(page, x, y); }
                                             select-to(page, x, y) => { root.select-to(page, x, y); }
                                             select-done => { root.select-done(); }
+                                            select-cancel => { root.select-cancel(); }
                                             hover(page, x, y) => { root.hover-page(page, x, y); }
                                             unhover => { root.leave-page(); }
                                             link-hovered: root.link-under-pointer;

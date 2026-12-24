@@ -1447,6 +1447,9 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<App>) {
             let capturing = window.upgrade().is_some_and(|w| w.global::<Screenshot>().get_active());
             if let Some(page) = index(page) {
                 app.with_viewer(|v| {
+                    if v.pinch_lifting() {
+                        return;
+                    }
                     if capturing { v.capture_from(page, x, y) } else { v.select_from(page, x, y) }
                 });
             }
@@ -1473,6 +1476,15 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<App>) {
             } else if let Some(link) = viewer.select_done() {
                 app.follow_link(link);
             }
+        }
+    });
+    window.on_select_cancel({
+        let app = app.clone();
+        move || {
+            app.with_viewer(|v| {
+                v.capture_cancel();
+                v.select_cancel();
+            })
         }
     });
     // The pointer over a page, or gone from it, for the cursor to show a

@@ -7,7 +7,9 @@
 
 mod common;
 
+use common::pointer::{self, touch};
 use common::{Scratch, write_text_pdf};
+use i_slint_core::input::TouchPhase;
 use melkkipdf::testing::{Area, Harness, Shot, Tabs};
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
@@ -104,6 +106,33 @@ fn scrolling_across_during_a_drag_takes_its_end_along() {
     let (_, outlined, _) = h.screenshot_outline().expect("no outline");
     assert!((outlined.width - 150.0).abs() < 0.01, "the outline is {outlined:?}");
     assert_eq!(outlined.height, 100.0);
+}
+
+/// A shown window in screenshot mode.
+fn shown(continuous: bool) -> Tabs {
+    let t = Tabs::new();
+    t.open("a.pdf", 10);
+    pointer::show(&t);
+    t.viewer(0).set_continuous(continuous);
+    pointer::pump(&t);
+    t.window.global::<melkkipdf::testing::Screenshot>().set_active(true);
+    t
+}
+
+#[test]
+fn a_pinch_takes_no_screenshot() {
+    let t = shown(false);
+    let (x, y) = pointer::on_top_page(&t, 100.0, 100.0);
+    touch(&t, 0, (x, y), TouchPhase::Started);
+    touch(&t, 1, (x, y + 200.0), TouchPhase::Started);
+    touch(&t, 1, (x, y + 250.0), TouchPhase::Moved);
+    touch(&t, 1, (x, y + 250.0), TouchPhase::Ended);
+    touch(&t, 0, (x, y), TouchPhase::Ended);
+    pointer::pump(&t);
+    assert!(t.take_screenshot_requests().is_empty());
+    let mode = t.window.global::<melkkipdf::testing::Screenshot>();
+    assert!(!mode.get_dragging(), "the outline is still there");
+    assert!(mode.get_active(), "the mode ended without a shot");
 }
 
 #[test]
