@@ -177,6 +177,31 @@ fn only_the_tab_shown_is_loaded_until_the_others_are_looked_at() {
 }
 
 #[test]
+fn going_through_the_tabs_leaves_the_settings_to_the_autosave() {
+    let directory = Scratch::new("switching");
+    let settings = directory.join("documents.json");
+    let paths = ["a.pdf", "b.pdf"].map(|name| directory.join(name));
+    {
+        let run = run_with(&settings);
+        for path in &paths {
+            write_pdf(path, 6);
+            run.open_file(path);
+        }
+        run.save();
+    }
+
+    {
+        let run = run_with(&settings);
+        run.restore();
+        run.autosave();
+        std::fs::remove_file(&settings).unwrap();
+        run.window.invoke_select_tab(0);
+        run.finish_loading();
+    }
+    assert!(!settings.exists(), "showing a tab for the first time saved the settings");
+}
+
+#[test]
 fn opening_a_restored_document_shows_and_loads_its_tab() {
     let directory = Scratch::new("restored-again");
     let settings = directory.join("documents.json");

@@ -449,6 +449,17 @@ pub struct Tabs {
     fingers: RefCell<Vec<i32>>,
 }
 
+/// How long a test waits for the settings to be saved.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The saves asked for are waited for, so a test finds what a run left behind
+/// as it would be moments later.
+impl Drop for Tabs {
+    fn drop(&mut self) {
+        self.app.store.borrow_mut().flush(SAVE_TIMEOUT);
+    }
+}
+
 impl Default for Tabs {
     fn default() -> Self {
         Self::new()
@@ -701,9 +712,10 @@ impl Tabs {
     }
 
     /// Writes out what the app remembers, as it does while it runs, when a
-    /// tab closes or the autosave timer fires.
+    /// tab closes or the autosave timer fires, and waits until it has.
     pub fn autosave(&self) {
         self.app.save();
+        self.app.store.borrow_mut().flush(SAVE_TIMEOUT);
     }
 
     /// Reopens the tabs saved last time, as a real run does on start, and

@@ -106,6 +106,14 @@ impl Reading {
         Ok(Self { file: own, started: HashSet::new(), crashed })
     }
 
+    /// The documents that took a viewer down and have not been read to the end
+    /// since, in the order of their paths.
+    pub fn crashed(&self) -> Vec<PathBuf> {
+        let mut crashed: Vec<PathBuf> = self.crashed.iter().cloned().collect();
+        crashed.sort();
+        crashed
+    }
+
     /// Whether the document at `path` took a viewer down and has not been read
     /// to the end since.
     pub fn crashed_on(&self, path: &Path) -> bool {

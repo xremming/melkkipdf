@@ -58,6 +58,9 @@ slint::include_modules!();
 /// How often changes are written out between the explicit save points, which
 /// bounds what a crash or a killed process can lose.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How long closing waits for the last save, which a slow disk or another
+/// viewer may hold up.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a problem stays on screen, long enough to read a sentence or two.
 const NOTICE_DURATION: Duration = Duration::from_secs(8);
 
@@ -314,6 +317,9 @@ impl App {
         }
 
         let index = self.add_waiting_tab(canonical, tab_title(&path));
+        // The tab comes back at its place even if reading the document takes the
+        // viewer down, unless that happens before this is done.
+        self.save();
         self.load(index, path);
         self.select(index);
     }
@@ -373,6 +379,7 @@ impl App {
             self.store.borrow_mut().update(&canonical, viewer.settings());
             viewer.deactivate();
         }
+        self.save();
         self.load(index, path);
         self.show(index);
     }
@@ -391,7 +398,6 @@ impl App {
         };
         let notice = self.crash_notice();
         self.store.borrow_mut().reading.start(&canonical);
-        self.save();
         // Taken before the worker opens the file, so a change in between is
         // one too many read rather than one missed.
         let version = FileVersion::of(&canonical);
@@ -1093,9 +1099,15 @@ impl App {
         }
     }
 
-    /// Records every open tab's view and the tabs themselves, then writes them
-    /// out if anything changed since the last save.
+    /// Records every open tab's view and the tabs themselves, then has them
+    /// written out if anything changed since the last save.
     pub(crate) fn save(&self) {
+        self.record();
+        self.store.borrow_mut().save();
+    }
+
+    /// Records every open tab's view and the tabs themselves in the store.
+    fn record(&self) {
         let open: Vec<(PathBuf, Option<ViewSettings>)> = self
             .tabs
             .borrow()
@@ -1113,16 +1125,15 @@ impl App {
             }
         }
         store.set_session(session);
-        if let Err(err) = store.save() {
-            log!("Failed to save settings: {err}.");
-        }
     }
 
-    /// Writes out what is remembered as the app closes. Whatever was still
-    /// being read did not crash it.
+    /// Writes out what is remembered as the app closes, and waits for it.
+    /// Whatever was still being read did not crash it.
     pub(crate) fn quit(&self) {
-        self.store.borrow_mut().reading.quit();
-        self.save();
+        self.record();
+        let mut store = self.store.borrow_mut();
+        store.reading.quit();
+        store.close(QUIT_TIMEOUT);
     }
 
     /// Brings back the tabs that were open when the app last closed and shows
@@ -1147,6 +1158,17 @@ impl App {
             };
             let title = tab_title(&path);
             self.add_waiting_tab(path, title);
+        }
+        // Reading a document does not wait for its tab to be saved, so one that
+        // crashed the app right away may not be among them.
+        let crashed = self.store.borrow().reading.crashed();
+        for path in crashed.into_iter().filter(|path| self.find(path).is_none()) {
+            if path.exists() {
+                let title = tab_title(&path);
+                self.add_waiting_tab(path, title);
+            } else {
+                self.store.borrow_mut().reading.close(&path);
+            }
         }
         if let Some(active) = active.and_then(|index| self.neighbour(index)) {
             self.select(active);

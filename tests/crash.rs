@@ -85,6 +85,44 @@ fn a_document_that_crashed_the_viewer_while_opening_is_left_unread() {
 }
 
 #[test]
+fn a_document_that_crashed_the_viewer_before_its_tab_was_saved_gets_one() {
+    let directory = Scratch::new("unsaved");
+    let settings = directory.join("documents.json");
+    let [a, b, gone] = documents(&directory, ["a.pdf", "b.pdf", "gone.pdf"]);
+    {
+        let run = run_with(&settings);
+        read(&run, &a);
+        run.autosave();
+        let saved = std::fs::read(&settings).unwrap();
+        run.start_opening(&b);
+        run.start_opening(&gone);
+        run.autosave();
+        // As if the crash had come first.
+        std::fs::write(&settings, saved).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+    }
+
+    {
+        let run = run_with(&settings);
+        run.restore();
+        assert_eq!(run.titles(), ["a.pdf", "b.pdf"]);
+        assert_eq!(run.active_tab(), 0);
+        assert_eq!(run.loaded(), [true, false]);
+        assert!(run.window.get_notice().contains("while reading b.pdf, so"));
+
+        // Closed, it does not come back.
+        run.window.invoke_close_tab(1);
+        run.finish_indexing();
+        run.finish_cataloguing();
+        run.save();
+    }
+    let run = run_with(&settings);
+    run.restore();
+    assert_eq!(run.titles(), ["a.pdf"]);
+    assert_eq!(run.window.get_notice(), "");
+}
+
+#[test]
 fn a_document_that_crashed_the_viewer_while_being_catalogued_is_left_unread() {
     let directory = Scratch::new("cataloguing");
     let settings = directory.join("documents.json");

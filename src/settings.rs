@@ -4,13 +4,15 @@
 //! Everything lives in one small JSON file under the platform's state
 //! directory. It is rewritten whole, through a temporary file synced and then
 //! renamed over the old one, so a crash or a power cut mid-write leaves the
-//! previous version intact.
+//! previous version intact. A thread of its own does that, since a sync takes
+//! as long as the disk is busy and the window would freeze for it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -188,15 +190,15 @@ mod stored_paths {
 }
 
 /// The remembered settings, loaded from and saved to one file. Changes are
-/// kept in memory and only written by [`Store::save`], and only when there is
-/// something new to write.
+/// kept in memory and only written after [`Store::save`], and only when there
+/// is something new to write.
 ///
 /// Two viewers can run at once and share the file (see
 /// [`crate::instance::Claim`]), so a save merges what changed here into what
 /// the file holds by then rather than replace what the other has saved.
 pub struct Store {
-    /// Where the file lives, or `None` for a store that is never written.
-    file: Option<PathBuf>,
+    /// What writes the file, or `None` for a store that is never written.
+    saver: Option<Saver>,
     documents: HashMap<PathBuf, DocumentEntry>,
     session: Session,
     image_filters: ImageFilters,
@@ -207,7 +209,7 @@ pub struct Store {
     changes: Changes,
 }
 
-/// What has changed since the store was last written.
+/// What has changed since the store was last handed to the saver.
 #[derive(Default)]
 struct Changes {
     /// The documents opened or changed.
@@ -230,6 +232,78 @@ impl Changes {
 
     fn document(&mut self, path: &Path) -> &mut DocumentChanges {
         self.documents.entry(path.to_path_buf()).or_default()
+    }
+
+    /// Adds the changes in `others`, whichever were made first: what they say
+    /// is only what has changed, not into what.
+    fn add(&mut self, others: Self) {
+        for (path, others) in others.documents {
+            let changes = self.documents.entry(path).or_default();
+            changes.settings |= others.settings;
+            changes.flags.extend(others.flags);
+        }
+        self.session |= others.session;
+        self.image_filters |= others.image_filters;
+    }
+}
+
+/// The thread that writes the settings, a save at a time in the order they
+/// were asked for. It ends with the store.
+struct Saver {
+    saves: Sender<Save>,
+    outcomes: Receiver<Outcome>,
+    /// How many saves were asked for whose outcome has not been heard.
+    pending: usize,
+}
+
+/// How one or more saves went.
+struct Outcome {
+    saves: usize,
+    /// What could not be written, to be tried again with the next save.
+    failed: Option<Changes>,
+}
+
+/// All that is remembered as a save is asked for, and what of it has changed.
+struct Save {
+    documents: HashMap<PathBuf, DocumentEntry>,
+    session: Session,
+    image_filters: ImageFilters,
+    keeps_session: bool,
+    changes: Changes,
+    /// Whether the viewer is closing, so there is no later save to leave
+    /// anything to.
+    last: bool,
+}
+
+impl Saver {
+    /// Starts the thread, which writes to `file`.
+    fn spawn(file: PathBuf) -> Self {
+        let (saves, asked) = mpsc::channel::<Save>();
+        let (reports, outcomes) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(mut save) = asked.recv() {
+                // The newest has all that is in the ones before it, so those
+                // asked for while the last was written need only one write.
+                let mut saves = 1;
+                while let Ok(newer) = asked.try_recv() {
+                    let older = std::mem::replace(&mut save, newer);
+                    save.changes.add(older.changes);
+                    saves += 1;
+                }
+                let failed = match save.write(&file) {
+                    Ok(true) => None,
+                    // The store finds the thread gone and stops saving.
+                    Ok(false) => return,
+                    Err(err) => {
+                        log!("Failed to save settings: {err}.");
+                        Some(save.changes)
+                    }
+                };
+                // A store that has gone has nothing to try again.
+                let _ = reports.send(Outcome { saves, failed });
+            }
+        });
+        Self { saves, outcomes, pending: 0 }
     }
 }
 
@@ -254,7 +328,7 @@ impl Store {
     /// A store that starts empty and never touches the disk.
     pub fn in_memory() -> Self {
         Self {
-            file: None,
+            saver: None,
             documents: HashMap::new(),
             session: Session::default(),
             image_filters: ImageFilters::default(),
@@ -296,7 +370,7 @@ impl Store {
             return store;
         }
         store.reading = Reading::open(&file.with_extension("json.reading"));
-        store.file = Some(file);
+        store.saver = Some(Saver::spawn(file));
         store
     }
 
@@ -434,26 +508,88 @@ impl Store {
         }
     }
 
-    /// Writes what changed since the store was last written, if anything did,
-    /// and takes in what another viewer has written to the file meanwhile.
-    pub fn save(&mut self) -> io::Result<()> {
-        if self.changes.is_empty() {
-            return Ok(());
+    /// Has what changed since the last save written, if anything did, without
+    /// waiting for it. What an earlier save failed to write goes with it.
+    pub fn save(&mut self) {
+        self.flush(Duration::ZERO);
+        self.send(false);
+    }
+
+    /// Writes what is left to write as the viewer closes, and waits for that,
+    /// but no longer than `limit`.
+    pub fn close(&mut self, limit: Duration) {
+        let started = Instant::now();
+        // What the saves before it fail to write is left for the last one.
+        self.flush(limit);
+        self.send(true);
+        if !self.flush(limit.saturating_sub(started.elapsed())) {
+            log!("Gave up waiting for the settings to be saved.");
         }
-        let Some(file) = self.file.clone() else {
-            forget_oldest(&mut self.documents, &self.session.tabs);
-            self.changes = Changes::default();
-            return Ok(());
+    }
+
+    /// Waits until every save asked for so far has been done, but no longer
+    /// than `limit`, and returns whether they have.
+    pub fn flush(&mut self, limit: Duration) -> bool {
+        let started = Instant::now();
+        while let Some(saver) = &mut self.saver
+            && saver.pending > 0
+        {
+            match saver.outcomes.recv_timeout(limit.saturating_sub(started.elapsed())) {
+                Ok(outcome) => {
+                    saver.pending -= outcome.saves;
+                    self.changes.add(outcome.failed.unwrap_or_default());
+                }
+                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Disconnected) => self.saver = None,
+            }
+        }
+        true
+    }
+
+    fn send(&mut self, last: bool) {
+        if self.changes.is_empty() {
+            return;
+        }
+        forget_oldest(&mut self.documents, &self.session.tabs);
+        let changes = std::mem::take(&mut self.changes);
+        let Some(saver) = &mut self.saver else {
+            return;
         };
+        let save = Save {
+            documents: self.documents.clone(),
+            session: self.session.clone(),
+            image_filters: self.image_filters,
+            keeps_session: self.keeps_session,
+            changes,
+            last,
+        };
+        if saver.saves.send(save).is_ok() {
+            saver.pending += 1;
+        }
+    }
+}
+
+impl Save {
+    /// Merges the changes into what `file` holds by now, which another viewer
+    /// may have written meanwhile, and returns whether it did. A file that has
+    /// come from a newer version since is left alone, and so not to be written
+    /// again.
+    fn write(&self, file: &Path) -> io::Result<bool> {
         if let Some(directory) = file.parent() {
             fs::create_dir_all(directory)?;
         }
-        let _lock = lock_beside(&file);
-        let stored = match read(&file)? {
+        let _lock = match lock_beside(file) {
+            Ok(lock) => lock,
+            // Better to risk what a viewer that is stuck may yet write than to
+            // lose what this one remembers for good.
+            Err(_) if self.last => None,
+            Err(err) => return Err(err),
+        };
+        let stored = match read(file)? {
             Contents::State(state) => state,
             Contents::Missing => self.everything(),
             Contents::Garbled(reason) => {
-                move_aside(&file, &reason)?;
+                move_aside(file, &reason)?;
                 self.everything()
             }
             Contents::Newer => {
@@ -462,8 +598,7 @@ impl Store {
                      nothing more is remembered this run.",
                     file.display()
                 );
-                self.file = None;
-                return Ok(());
+                return Ok(false);
             }
         };
 
@@ -471,7 +606,7 @@ impl Store {
         self.merge_into(&mut documents);
         let session = if self.changes.session { self.session.clone() } else { stored.session };
         forget_oldest(&mut documents, self.session.tabs.iter().chain(&session.tabs));
-        let mut entries: Vec<DocumentEntry> = documents.values().cloned().collect();
+        let mut entries: Vec<DocumentEntry> = documents.into_values().collect();
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         let state = StateFile {
             version: VERSION,
@@ -483,17 +618,8 @@ impl Store {
                 stored.image_filters
             },
         };
-        replace(&file, &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?)?;
-
-        // The documents open here go on as the window shows them.
-        for tab in &self.session.tabs {
-            if let Some(entry) = self.documents.remove(tab) {
-                documents.insert(tab.clone(), entry);
-            }
-        }
-        self.documents = documents;
-        self.changes = Changes::default();
-        Ok(())
+        replace(file, &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?)?;
+        Ok(true)
     }
 
     /// All that is remembered, for a file that no longer holds any of it.
@@ -572,16 +698,24 @@ fn lock_within(
 /// Keeps other viewers from saving to `file` until the lock is dropped, so
 /// none of them writes between the read and the write of a save here. The lock
 /// file is never removed, as another could be waiting on it. A file system
-/// without locks is no reason not to save, so there is not always one.
-fn lock_beside(file: &Path) -> Option<File> {
+/// without locks is no reason not to save, so there is not always one. Fails
+/// when another viewer does not let go of it within [`LOCK_TIMEOUT`].
+fn lock_beside(file: &Path) -> io::Result<Option<File>> {
     let lock = File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(file.with_extension("json.lock"))
-        .ok()?;
-    lock.lock().ok()?;
-    Some(lock)
+        .open(file.with_extension("json.lock"));
+    let Ok(lock) = lock else {
+        return Ok(None);
+    };
+    match lock_within(LOCK_TIMEOUT, || lock.try_lock()) {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "another viewer keeps them locked"))
+        }
+        Err(TryLockError::Error(_)) => Ok(None),
+    }
 }
 
 /// The state directory of the flatpak the viewer runs in, when it runs in one
@@ -712,9 +846,11 @@ fn backup_path(file: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use super::{
-        MAX_DOCUMENTS, PALETTE, SHAPES, Session, Shape, Store, flatpak_state_dir, replace,
+        LOCK_TIMEOUT, MAX_DOCUMENTS, PALETTE, SHAPES, Session, Shape, Store, flatpak_state_dir,
+        lock_beside, replace,
     };
     use crate::{FitMode, ImageFilters, Spread, ViewSettings};
 
@@ -742,6 +878,15 @@ mod tests {
         Scratch(directory)
     }
 
+    impl Store {
+        /// Saves and waits for it, expecting it to work.
+        fn save_now(&mut self) {
+            self.save();
+            assert!(self.flush(Duration::from_secs(30)), "saving took too long");
+            assert!(self.changes.is_empty(), "the settings were not saved");
+        }
+    }
+
     fn custom() -> ViewSettings {
         ViewSettings {
             continuous: false,
@@ -759,7 +904,7 @@ mod tests {
         let mut store = Store::load(file.clone());
         store.update(Path::new("/docs/a.pdf"), custom());
         store.set_session(Session { tabs: vec!["/docs/a.pdf".into()], active: Some(0) });
-        store.save().unwrap();
+        store.save_now();
 
         let loaded = Store::load(file);
         assert_eq!(loaded.document(Path::new("/docs/a.pdf")), Some(custom()));
@@ -841,7 +986,7 @@ mod tests {
         let file = directory.join("documents.json");
         let mut store = Store::load(file.clone());
         let bookmarks = store.toggle_bookmark(Path::new("/docs/a.pdf"), 3);
-        store.save().unwrap();
+        store.save_now();
 
         let loaded = Store::load(file);
         assert_eq!(loaded.bookmarks(Path::new("/docs/a.pdf")), bookmarks);
@@ -874,7 +1019,7 @@ mod tests {
         let file = directory.join("documents.json");
         let mut store = Store::load(file.clone());
         store.toggle_bookmark(Path::new("/docs/a.pdf"), 3);
-        store.save().unwrap();
+        store.save_now();
 
         // Version 2 is what the builds without shapes or filters write, and
         // the newest version they take for their own.
@@ -937,7 +1082,7 @@ mod tests {
         let path = Path::new("/docs/a.pdf");
         let mut store = Store::load(file.clone());
         let bookmarks = store.toggle_bookmark(path, 3);
-        store.save().unwrap();
+        store.save_now();
 
         set_permissions(&file, Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&file).is_ok() {
@@ -946,7 +1091,7 @@ mod tests {
         }
         let mut store = Store::load(file.clone());
         store.record_open(path);
-        store.save().unwrap();
+        store.save_now();
         set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
         assert_eq!(Store::load(file).bookmarks(path), bookmarks);
     }
@@ -960,7 +1105,7 @@ mod tests {
 
         let mut store = Store::load(file.clone());
         store.update(Path::new("/docs/a.pdf"), custom());
-        store.save().unwrap();
+        store.save_now();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
         assert!(!directory.join("documents.json.bak").exists());
     }
@@ -994,7 +1139,7 @@ mod tests {
         store.update(&raw, custom());
         store.toggle_bookmark(&plain, 3);
         store.set_session(session.clone());
-        store.save().unwrap();
+        store.save_now();
 
         let loaded = Store::load(file.clone());
         assert_eq!(loaded.session(), session);
@@ -1020,7 +1165,7 @@ mod tests {
         let mut store = Store::load(file.clone());
         store.toggle_bookmark(shared, 1);
         store.toggle_bookmark(shared, 2);
-        store.save().unwrap();
+        store.save_now();
 
         // Both have loaded the file before either changes anything.
         let mut a = Store::load(file.clone());
@@ -1029,10 +1174,10 @@ mod tests {
         a.remove_bookmark(shared, 1);
         a.toggle_bookmark(other, 5);
         a.set_image_filters(ImageFilters { hide_small: false, group_repeats: false });
-        a.save().unwrap();
+        a.save_now();
         b.update(shared, custom());
         b.set_bookmark_hue(shared, 2, 77);
-        b.save().unwrap();
+        b.save_now();
 
         let loaded = Store::load(file.clone());
         assert_eq!(pages(&loaded, shared), [2, 3]);
@@ -1048,9 +1193,9 @@ mod tests {
         b.remove_bookmark(shared, 3);
         b.toggle_bookmark(shared, 3);
         b.remove_bookmark(shared, 3);
-        b.save().unwrap();
+        b.save_now();
         a.toggle_bookmark(shared, 9);
-        a.save().unwrap();
+        a.save_now();
         assert_eq!(pages(&Store::load(file), shared), [2, 9]);
     }
 
@@ -1064,7 +1209,7 @@ mod tests {
                 scope.spawn(move || {
                     for page in 0..10 {
                         store.toggle_bookmark(Path::new(&format!("/docs/{viewer}.pdf")), page);
-                        store.save().unwrap();
+                        store.save_now();
                     }
                 });
             }
@@ -1086,13 +1231,13 @@ mod tests {
         second.leave_session();
         second.set_session(session("/docs/b.pdf"));
         second.update(Path::new("/docs/b.pdf"), custom());
-        second.save().unwrap();
+        second.save_now();
         assert_eq!(Store::load(file.clone()).session(), Session::default());
 
         first.set_session(session("/docs/a.pdf"));
-        first.save().unwrap();
+        first.save_now();
         second.toggle_bookmark(Path::new("/docs/b.pdf"), 2);
-        second.save().unwrap();
+        second.save_now();
         let loaded = Store::load(file);
         assert_eq!(loaded.session(), session("/docs/a.pdf"));
         assert_eq!(loaded.document(Path::new("/docs/b.pdf")), Some(custom()));
@@ -1102,27 +1247,23 @@ mod tests {
     fn an_open_document_keeps_the_view_its_window_shows() {
         let directory = scratch("open");
         let file = directory.join("documents.json");
-        let (open, closed) = (Path::new("/docs/a.pdf"), Path::new("/docs/b.pdf"));
+        let open = Path::new("/docs/a.pdf");
         let mut a = Store::load(file.clone());
         a.set_session(Session { tabs: vec![open.into()], active: Some(0) });
         a.record_open(open);
         let mut b = Store::load(file.clone());
-        for path in [open, closed] {
-            b.update(path, custom());
-            b.toggle_bookmark(path, 4);
-        }
-        b.save().unwrap();
-        a.save().unwrap();
+        b.update(open, custom());
+        b.toggle_bookmark(open, 4);
+        b.save_now();
+        a.save_now();
 
-        // A document not open here takes on what the other viewer saved, and
-        // the open one goes on as its window shows it.
-        assert_eq!(a.document(closed), Some(custom()));
+        // The open one goes on as its window shows it.
         assert_eq!(a.document(open), Some(ViewSettings::default()));
         assert_eq!(pages(&a, open), Vec::<usize>::new());
         // That is not a change of its own, so the file keeps the other's.
         a.update(open, ViewSettings::default());
         a.set_image_filters(ImageFilters { hide_small: false, group_repeats: false });
-        a.save().unwrap();
+        a.save_now();
         let loaded = Store::load(file);
         assert_eq!(loaded.document(open), Some(custom()));
         assert_eq!(pages(&loaded, open), [4]);
@@ -1135,13 +1276,13 @@ mod tests {
         let path = Path::new("/docs/a.pdf");
         let mut store = Store::load(file.clone());
         store.toggle_bookmark(path, 3);
-        store.save().unwrap();
+        store.save_now();
 
         // One garbled meanwhile is moved aside, and all that is remembered
         // written in its place.
         std::fs::write(&file, "{ not json").unwrap();
         store.update(path, custom());
-        store.save().unwrap();
+        store.save_now();
         assert_eq!(
             std::fs::read_to_string(directory.join("documents.json.bak")).unwrap(),
             "{ not json"
@@ -1152,7 +1293,7 @@ mod tests {
         let newer = r#"{"version": 99}"#;
         std::fs::write(&file, newer).unwrap();
         store.toggle_bookmark(path, 5);
-        store.save().unwrap();
+        store.save_now();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
     }
 
@@ -1176,16 +1317,54 @@ mod tests {
     }
 
     #[test]
+    fn a_viewer_that_keeps_the_settings_locked_holds_up_no_other() {
+        let directory = scratch("locked");
+        let file = directory.join("documents.json");
+        let path = Path::new("/docs/a.pdf");
+        let mut store = Store::load(file.clone());
+        let lock = lock_beside(&file).unwrap();
+
+        // Asking for a save does not wait for the lock, and the saver not for
+        // long. What it could not write goes with the next save.
+        let started = Instant::now();
+        store.toggle_bookmark(path, 3);
+        store.save();
+        store.toggle_bookmark(path, 5);
+        store.save();
+        assert!(started.elapsed() < LOCK_TIMEOUT / 2, "saving waited for the lock");
+        assert!(store.flush(Duration::from_secs(30)));
+        assert!(!store.changes.is_empty());
+        assert!(!file.exists());
+        drop(lock);
+        store.save_now();
+        assert_eq!(pages(&Store::load(file.clone()), path), [3, 5]);
+
+        // The last save has none after it, so it goes ahead all the same.
+        let _lock = lock_beside(&file).unwrap();
+        store.toggle_bookmark(path, 7);
+        store.close(Duration::from_secs(30));
+        assert_eq!(pages(&Store::load(file.clone()), path), [3, 5, 7]);
+
+        // Closing has its limits too.
+        store.toggle_bookmark(path, 9);
+        let started = Instant::now();
+        store.close(Duration::from_millis(50));
+        assert!(started.elapsed() < LOCK_TIMEOUT / 2, "closing waited for the lock");
+        // The directory goes with the test, so nothing may write to it later.
+        assert!(store.flush(Duration::from_secs(30)));
+    }
+
+    #[test]
     fn saving_without_changes_does_not_write() {
         let directory = scratch("unchanged");
         let file = directory.join("documents.json");
         let mut store = Store::load(file.clone());
         store.update(Path::new("/docs/a.pdf"), custom());
-        store.save().unwrap();
+        store.save_now();
         std::fs::remove_file(&file).unwrap();
 
         store.update(Path::new("/docs/a.pdf"), custom());
-        store.save().unwrap();
+        store.save_now();
         assert!(!file.exists(), "an unchanged store was written again");
     }
 
@@ -1201,7 +1380,7 @@ mod tests {
         // bookmark, so they survive in place of the two after them.
         store.set_session(Session { tabs: vec!["/docs/0.pdf".into()], active: Some(0) });
         store.toggle_bookmark(Path::new("/docs/1.pdf"), 0);
-        store.save().unwrap();
+        store.save_now();
 
         assert_eq!(store.documents.len(), MAX_DOCUMENTS);
         assert!(store.document(Path::new("/docs/0.pdf")).is_some());
