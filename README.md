@@ -5,7 +5,7 @@ A fast, minimal PDF viewer for Linux and macOS, inspired by
 
 ## Install
 
-On Linux:
+On Linux, on x86_64:
 
 ```sh
 flatpak install https://xremming.github.io/melkkipdf/melkkipdf.flatpakref

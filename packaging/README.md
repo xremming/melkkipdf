@@ -36,6 +36,9 @@ wherever it is called from.
 flatpak install https://xremming.github.io/melkkipdf/melkkipdf.flatpakref
 ```
 
+The repository holds the flatpak for x86_64 only, which is what the release
+workflow's runner builds.
+
 On macOS, download `MelkkiPDF-<version>.dmg` from the
 [latest release](https://github.com/xremming/melkkipdf/releases/latest),
 open it, and drag MelkkiPDF onto Applications.
