@@ -63,7 +63,9 @@ fn top_of(kind: DestinationKind) -> Option<f32> {
         DestinationKind::XYZ { top, .. }
         | DestinationKind::FitH { top }
         | DestinationKind::FitBH { top } => top,
-        DestinationKind::FitR { top, .. } => Some(top),
+        // The bindings name a rectangle's sides as if the page's coordinates
+        // ran upwards, but they run down, so the upper one is the smaller.
+        DestinationKind::FitR { top, bottom, .. } => Some(top.min(bottom)),
         _ => None,
     }
 }

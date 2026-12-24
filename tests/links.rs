@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{Scratch, broken_link, link_to_page, link_to_uri, write_linked_pdf};
+use common::{Scratch, broken_link, link_to_page, link_to_uri, page_object, write_linked_pdf};
 use melkkipdf::testing::{Area, Harness, LinkTarget, PageLink, Tabs};
 
 /// Where the harness's text sits on a page: lines start 72pt from the top,
@@ -153,6 +153,24 @@ fn links_in_a_document_go_to_their_page_or_open_their_address() {
     assert!(t.window.get_link_under_pointer());
     t.window.invoke_leave_page();
     assert!(!t.window.get_link_under_pointer());
+}
+
+#[test]
+fn a_link_to_a_rectangle_goes_to_its_top() {
+    let directory = Scratch::new("links-rectangle");
+    let path = directory.join("rectangle.pdf");
+    // From 100 to 700 points up a page 792 tall.
+    let link = format!(
+        "<< /Type /Annot /Subtype /Link /Rect [72 680 200 700] \
+         /Dest [{} 0 R /FitR 72 100 540 700] >>",
+        page_object(1)
+    );
+    write_linked_pdf(&path, &[&["Contents"], &["Figure"]], &[vec![link]]);
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    let links = t.viewer(0).page_links(0);
+    assert_eq!(links[0].target, LinkTarget::Page { page: 1, top: Some(92.0) });
 }
 
 /// MuPDF takes a destination naming an object the file lacks as the first
