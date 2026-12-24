@@ -374,7 +374,7 @@ impl App {
         {
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[index];
-            tab.viewer = Some(viewer);
+            tab.viewer = Some(viewer.clone());
             tab.outline = ModelRc::new(VecModel::from(outline));
             tab.indexer = Some(indexer);
             tab.cataloguer = Some(cataloguer);
@@ -383,6 +383,15 @@ impl App {
             tab.bookmarks.set_vec(flags(&bookmarks, &tab.outline));
         }
         if self.active.get() == Some(index) {
+            // The search field works while the tab is loading, and showing the
+            // viewer puts the viewer's own query in it.
+            if let Some(mode) = SearchMode::from_index(window.get_search_mode()) {
+                viewer.set_search_mode(mode);
+            }
+            let query = window.get_search_text();
+            if !query.is_empty() {
+                viewer.search_edited(&query);
+            }
             self.show(index);
         }
     }
@@ -937,6 +946,7 @@ impl App {
         window.set_status(status.into());
         window.set_search_results(ModelRc::default());
         window.set_search_text(SharedString::new());
+        window.set_search_mode(SearchMode::default().index());
         window.set_search_status(SharedString::new());
         window.set_search_current(-1);
     }

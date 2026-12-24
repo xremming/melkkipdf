@@ -569,6 +569,41 @@ fn shown_with_text(name: &str, pages: &[&[&str]]) -> (Scratch, Tabs) {
 }
 
 #[test]
+fn a_query_typed_while_the_document_loads_is_searched_once_it_has() {
+    let directory = Scratch::new("search-loading");
+    let path = directory.join("book.pdf");
+    write_text_pdf(&path, &[&["Chapter one"], &["The end"]]);
+    let t = Tabs::new();
+    t.open("a.pdf", 5);
+    t.viewer(0).set_search_mode(SearchMode::Meaning);
+    t.window.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
+    t.window.show().unwrap();
+
+    t.start_opening(&path);
+    assert_eq!(t.window.get_search_mode(), 0, "the last tab's mode stayed for the new one");
+    press(&t, "f", true);
+    for key in ["e", "n", "d"] {
+        press(&t, key, false);
+    }
+    t.finish_loading();
+    assert_eq!(t.window.get_search_text(), "end", "loading emptied the field");
+    t.finish_indexing();
+    wait(150);
+    assert_eq!(t.window.get_search_status(), "1 match.");
+    assert_eq!(t.window.get_current_page(), 2);
+
+    // The kind of search picked meanwhile is kept too.
+    let other = directory.join("other.pdf");
+    write_text_pdf(&other, &[&["Introduction"]]);
+    t.start_opening(&other);
+    assert_eq!(t.window.get_search_text(), "");
+    press_shifted(&t, "F");
+    t.finish_loading();
+    assert_eq!(t.window.get_search_mode(), 1);
+    assert_eq!(t.viewer(2).search_mode(), SearchMode::Meaning);
+}
+
+#[test]
 fn arrow_keys_in_the_field_step_between_hits() {
     let (_directory, t) =
         shown_with_text("search-arrows", &[&["Chapter one"], &["The end"], &["Another end"]]);
