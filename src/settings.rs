@@ -161,67 +161,37 @@ impl Store {
         }
     }
 
-    /// Loads the store from `file`. A missing file is simply an empty store. An
-    /// unreadable one is moved aside to a backup (see [`backup_path`]), rather
-    /// than overwritten by the next save, and the store starts empty.
+    /// Loads the store from `file`. A missing file is simply an empty store. One
+    /// that makes no sense is moved aside to a backup (see [`backup_path`]),
+    /// rather than overwritten by the next save, and the store starts empty.
     ///
-    /// A file written by a newer version is left where it is and the store
-    /// never writes it, so running an older build does not lose what the
-    /// newer one remembered. That run remembers nothing.
+    /// A file written by a newer version, or one that cannot be read or moved
+    /// aside, is left where it is and the store never writes it, so what it
+    /// holds is not lost. That run remembers nothing.
     pub fn load(file: PathBuf) -> Self {
         let mut store = Self { file: Some(file.clone()), ..Self::in_memory() };
-        let contents = match fs::read(&file) {
-            Ok(contents) => contents,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return store,
-            Err(err) => {
-                log!("Failed to read settings from {}: {err}.", file.display());
-                return store;
-            }
-        };
-
-        // The version alone, so a newer file is recognised even when the rest
-        // of its layout would not parse.
-        #[derive(Deserialize)]
-        struct Versioned {
-            version: u32,
-        }
-        if let Ok(Versioned { version }) = serde_json::from_slice(&contents)
-            && version > VERSION
-        {
-            log!(
-                "Settings in {} come from a newer version, so they are left alone and nothing \
-                 is remembered this run.",
-                file.display()
-            );
-            store.file = None;
-            return store;
-        }
-
-        let parsed = serde_json::from_slice::<StateFile>(&contents)
-            .map_err(|err| err.to_string())
-            .and_then(|state| match state.version {
-                OLDEST_READABLE..=VERSION => Ok(state),
-                other => Err(format!("unknown version {other}")),
-            });
-        match parsed {
-            Ok(state) => {
+        let left_alone = match read(&file) {
+            Ok(Contents::Missing) => return store,
+            Ok(Contents::State(state)) => {
                 store.documents =
                     state.documents.into_iter().map(|entry| (entry.path.clone(), entry)).collect();
                 store.session = state.session;
                 store.image_filters = state.image_filters;
+                return store;
             }
-            Err(err) => {
-                let backup = backup_path(&file);
-                log!(
-                    "Settings in {} are unreadable ({err}), so they were moved to {}.",
-                    file.display(),
-                    backup.display()
-                );
-                if let Err(err) = fs::rename(&file, &backup) {
-                    log!("Failed to move the unreadable settings aside: {err}.");
-                }
-            }
-        }
+            Ok(Contents::Garbled(reason)) => match move_aside(&file, &reason) {
+                Ok(()) => return store,
+                Err(err) => format!("are garbled and cannot be moved aside ({err})"),
+            },
+            Ok(Contents::Newer) => "come from a newer version".to_owned(),
+            Err(err) => format!("cannot be read ({err})"),
+        };
+        log!(
+            "Settings in {} {left_alone}, so they are left alone and nothing is remembered this \
+             run.",
+            file.display()
+        );
+        store.file = None;
         store
     }
 
@@ -465,9 +435,57 @@ fn least_used<T: Copy + PartialEq>(
         .expect("there is always a choice")
 }
 
-/// Where to move an unreadable settings `file`: `<file>.bak`, or the first of
+/// What a settings file turned out to hold.
+enum Contents {
+    Missing,
+    State(StateFile),
+    /// The layout of a newer version of the viewer.
+    Newer,
+    /// Nothing any version wrote, and why it is taken for that.
+    Garbled(String),
+}
+
+fn read(file: &Path) -> io::Result<Contents> {
+    let contents = match fs::read(file) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Contents::Missing),
+        Err(err) => return Err(err),
+    };
+
+    // The version alone, so a newer file is recognised even when the rest of
+    // its layout would not parse.
+    #[derive(Deserialize)]
+    struct Versioned {
+        version: u32,
+    }
+    if let Ok(Versioned { version }) = serde_json::from_slice(&contents)
+        && version > VERSION
+    {
+        return Ok(Contents::Newer);
+    }
+
+    Ok(match serde_json::from_slice::<StateFile>(&contents) {
+        Ok(state) if state.version >= OLDEST_READABLE => Contents::State(state),
+        Ok(state) => Contents::Garbled(format!("unknown version {}", state.version)),
+        Err(err) => Contents::Garbled(err.to_string()),
+    })
+}
+
+/// Moves a garbled settings `file` out of the way of the next save.
+fn move_aside(file: &Path, reason: &str) -> io::Result<()> {
+    let backup = backup_path(file);
+    fs::rename(file, &backup)?;
+    log!(
+        "Settings in {} are garbled ({reason}), so they were moved to {}.",
+        file.display(),
+        backup.display()
+    );
+    Ok(())
+}
+
+/// Where to move a garbled settings `file`: `<file>.bak`, or the first of
 /// `<file>.1.bak`, `<file>.2.bak` and so on that is free, so a second
-/// unreadable file never replaces the backup of the first.
+/// garbled file never replaces the backup of the first.
 fn backup_path(file: &Path) -> PathBuf {
     let first = file.with_extension("json.bak");
     if !first.exists() {
@@ -692,6 +710,31 @@ mod tests {
             std::fs::read_to_string(directory.join("documents.json.bak")).unwrap(),
             "{ not json"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_alone() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = scratch("denied");
+        let file = directory.join("documents.json");
+        let path = Path::new("/docs/a.pdf");
+        let mut store = Store::load(file.clone());
+        let bookmarks = store.toggle_bookmark(path, 3);
+        store.save().unwrap();
+
+        set_permissions(&file, Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            // Nothing is out of root's reach, so there is nothing to test.
+            return;
+        }
+        let mut store = Store::load(file.clone());
+        store.record_open(path);
+        store.save().unwrap();
+        set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(Store::load(file).bookmarks(path), bookmarks);
     }
 
     #[test]
