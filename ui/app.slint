@@ -340,22 +340,36 @@ component PageImageView inherits Rectangle {
     }
 }
 
-// A single fixed-size page thumbnail for the sidebar. The image is letterboxed
-// into a uniform box so every thumbnail row is the same height (which the
-// sidebar ListView needs for stable scrolling).
+// A page's thumbnail for the sidebar, a sheet of the page's own shape as large
+// as fits a box every thumbnail shares. Only the width follows the sheet, so
+// the pages of a spread sit together; the height is always the box's, as the
+// sidebar ListView needs rows of one height for stable scrolling.
 component ThumbView inherits Rectangle {
     in property <PageEntry> entry;
-    width: 96px;
-    height: 128px;
-    background: white;
-    border-width: 1px;
-    border-color: #555555;
+    property <length> box-width: 96px;
+    property <length> box-height: 128px;
+    // From points to the sheet's size.
+    property <length> scale: min(box-width / max(entry.width-pt, 1), box-height / max(entry.height-pt, 1));
+    width: sheet.width;
+    height: box-height;
 
-    Image {
-        source: entry.image;
-        width: 100%;
-        height: 100%;
-        image-fit: contain;
+    sheet := Rectangle {
+        width: max(root.entry.width-pt, 1) * root.scale;
+        height: max(root.entry.height-pt, 1) * root.scale;
+        background: white;
+
+        Image {
+            source: root.entry.image;
+            width: 100%;
+            height: 100%;
+            image-fit: contain;
+        }
+
+        // Over the image, which covers the whole sheet.
+        Rectangle {
+            border-width: 1px;
+            border-color: #555555;
+        }
     }
 
     if entry.image.width == 0 && !entry.failed: Spinner {
