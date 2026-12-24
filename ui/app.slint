@@ -1387,6 +1387,23 @@ export component MainWindow inherits Window {
                 root.cycle-tabs(event.modifiers.shift || event.text == Key.Backtab ? -1 : 1);
                 return accept;
             }
+            // Home and End mean the same with Ctrl, as in other viewers.
+            if (event.text == Key.Home) { root.nav-home(); return accept; }
+            if (event.text == Key.End) { root.nav-end(); return accept; }
+            // Any other key with Ctrl, Cmd or Alt held is some other shortcut,
+            // not the single key. Only a Mac's Option can be there to type a
+            // symbol, as AltGr is elsewhere, and Slint reports it as alt but
+            // AltGr not at all.
+            let symbol = event.text == "+" || event.text == "-" || event.text == "="
+                || event.text == "/" || event.text == ":";
+            if (event.modifiers.control || event.modifiers.meta
+                || (event.modifiers.alt && !(symbol && Platform.os == OperatingSystemType.macos))) {
+                return reject;
+            }
+            // Caps Lock changes the case of a letter as Shift does, so the
+            // case goes by Shift alone: a capital below is the letter with
+            // Shift held.
+            let key = event.modifiers.shift ? event.text.to-uppercase() : event.text.to-lowercase();
             // The rest are single keys, laid out as in Vim and zathura so
             // the viewer reads well from the keyboard alone. Zoom and the
             // fits: + and - zoom, = is 100%, S fits the width and A the
@@ -1394,9 +1411,9 @@ export component MainWindow inherits Window {
             if (event.text == "+") { root.zoom-in(); return accept; }
             if (event.text == "-") { root.zoom-out(); return accept; }
             if (event.text == "=") { root.zoom-reset(); return accept; }
-            if (event.text == "s") { root.fit-width(); return accept; }
-            if (event.text == "a") { root.fit-page(); return accept; }
-            if (event.text == "c") { root.toggle-continuous(); return accept; }
+            if (key == "s") { root.fit-width(); return accept; }
+            if (key == "a") { root.fit-page(); return accept; }
+            if (key == "c") { root.toggle-continuous(); return accept; }
             if (event.text == "1") { root.set-spread(0); return accept; }
             if (event.text == "2") { root.set-spread(1); return accept; }
             if (event.text == "3") { root.set-spread(2); return accept; }
@@ -1407,37 +1424,35 @@ export component MainWindow inherits Window {
                 root.focus-search();
                 return accept;
             }
-            if (event.text == "n") { root.search-step(1); return accept; }
-            if (event.text == "N") { root.search-step(-1); return accept; }
+            if (key == "n") { root.search-step(1); return accept; }
+            if (key == "N") { root.search-step(-1); return accept; }
             // Bookmarks: D flags the page, B and Shift+B flip to the next and
             // previous flag, M sets the dog-ear on the page, and Tab flips
             // back to it, or to where the last flip came from. Tab is
             // otherwise free here: the fields are reached with keys of their
             // own or a click, not by tabbing.
-            if (event.text == "d") { root.toggle-bookmark(); return accept; }
-            if (event.text == "b") { root.bookmark-step(1); return accept; }
-            if (event.text == "B") { root.bookmark-step(-1); return accept; }
-            if (event.text == "m") { root.mark-return-page(); return accept; }
+            if (key == "d") { root.toggle-bookmark(); return accept; }
+            if (key == "b") { root.bookmark-step(1); return accept; }
+            if (key == "B") { root.bookmark-step(-1); return accept; }
+            if (key == "m") { root.mark-return-page(); return accept; }
             if (event.text == Key.Tab) { root.flip-back(); return accept; }
             // O opens a document, Y yanks a page or part of one as an image
             // with the next click or drag, T shows or hides the sidebar, and
             // a colon puts the cursor in the page field, as :42 goes to a
             // line in Vim.
-            if (event.text == "o") { root.open-document(); return accept; }
-            if (event.text == "y") { root.toggle-screenshot-mode(); return accept; }
-            if (event.text == "t") { root.toggle-sidebar(); return accept; }
+            if (key == "o") { root.open-document(); return accept; }
+            if (key == "y") { root.toggle-screenshot-mode(); return accept; }
+            if (key == "t") { root.toggle-sidebar(); return accept; }
             if (event.text == ":") { page-field.take-focus(); return accept; }
             // The arrows, and H, J, K and L as in Vim; Shift+J, Shift+K and
             // Shift+Space turn pages too, as in zathura.
-            if (event.text == Key.UpArrow || event.text == "k") { root.nav-line(-1); return accept; }
-            if (event.text == Key.DownArrow || event.text == "j") { root.nav-line(1); return accept; }
-            if (event.text == Key.LeftArrow || event.text == "h" || event.text == "K") { root.nav-page(-1); return accept; }
-            if (event.text == Key.RightArrow || event.text == "l" || event.text == "J") { root.nav-page(1); return accept; }
+            if (event.text == Key.UpArrow || key == "k") { root.nav-line(-1); return accept; }
+            if (event.text == Key.DownArrow || key == "j") { root.nav-line(1); return accept; }
+            if (event.text == Key.LeftArrow || key == "h" || key == "K") { root.nav-page(-1); return accept; }
+            if (event.text == Key.RightArrow || key == "l" || key == "J") { root.nav-page(1); return accept; }
             if (event.text == Key.PageUp) { root.nav-page(-1); return accept; }
             if (event.text == Key.PageDown) { root.nav-page(1); return accept; }
             if (event.text == " ") { root.nav-page(event.modifiers.shift ? -1 : 1); return accept; }
-            if (event.text == Key.Home) { root.nav-home(); return accept; }
-            if (event.text == Key.End) { root.nav-end(); return accept; }
             return reject;
         }
 

@@ -3,7 +3,7 @@
 
 use i_slint_backend_testing::ElementHandle;
 use melkkipdf::Spread;
-use melkkipdf::testing::{Harness, Tabs};
+use melkkipdf::testing::{Harness, Screenshot, Tabs};
 use slint::ComponentHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 
@@ -354,4 +354,97 @@ fn zoom_and_fit_have_single_keys() {
     press(&t, "=");
     // At 100% a point is a CSS pixel: 96 per inch over 72 points.
     assert!((t.window.get_density() - 96.0 / 72.0).abs() < 1e-4, "= is 100%");
+}
+
+/// Presses and releases `key` with `modifier` held.
+fn press_with(t: &Tabs, modifier: Key, key: impl Into<slint::SharedString> + Clone) {
+    let window = t.window.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: modifier.into() });
+    press(t, key);
+    window.dispatch_event(WindowEvent::KeyReleased { text: modifier.into() });
+}
+
+#[test]
+fn caps_lock_does_not_change_what_the_single_keys_do() {
+    let t = Tabs::new();
+    t.open("a.pdf", 20);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+
+    // Caps Lock turns the letters into capitals with no Shift held.
+    press(&t, "D");
+    assert_eq!(t.flags().len(), 1, "D did not flag the page");
+    press(&t, "C");
+    assert!(!t.window.get_continuous(), "C did not switch modes");
+    press(&t, "A");
+    press(&t, "J");
+    assert_eq!(t.window.get_current_page(), 2);
+    press(&t, "J");
+    press(&t, "D");
+    press(&t, "K");
+    press(&t, "D");
+    assert_eq!(t.flags().len(), 3);
+
+    // From page 2 the next flag is on page 3, and the previous on page 1.
+    press(&t, "B");
+    assert_eq!(t.window.get_current_page(), 3, "B went back with Caps Lock on");
+    // With Shift held too, Linux takes the letter back to a small one while
+    // macOS leaves it a capital, and either way it is Shift+B.
+    press_shifted(&t, "b");
+    assert_eq!(t.window.get_current_page(), 2, "Shift+B went on with Caps Lock on");
+    press_shifted(&t, "B");
+    assert_eq!(t.window.get_current_page(), 1);
+    // A key with no shifted meaning still has none.
+    press_shifted(&t, "d");
+    assert_eq!(t.flags().len(), 3, "Shift+D took the flag away");
+}
+
+#[test]
+fn the_single_keys_do_nothing_with_ctrl_cmd_or_alt_held() {
+    let t = Tabs::new();
+    t.open("a.pdf", 20);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+    t.viewer(0).set_continuous(false);
+    t.viewer(0).fit_page();
+    press(&t, "d");
+    press(&t, "m");
+    press(&t, "l");
+    press(&t, "l");
+    let density = t.window.get_density();
+
+    for modifier in [Key::Control, Key::Meta, Key::Alt] {
+        for key in ["s", "d", "m", "b", "t", "y", "h", "j", "k", "l", " "] {
+            press_with(&t, modifier, key);
+        }
+        press_with(&t, modifier, Key::PageDown);
+        assert_eq!(t.window.get_current_page(), 3, "{modifier:?} turned the page");
+        assert_eq!(t.return_page(), Some(0), "{modifier:?}+M moved the dog-ear");
+        assert_eq!(t.flags().len(), 1, "{modifier:?}+D flagged the page");
+        assert_eq!(t.window.get_density(), density, "{modifier:?}+S changed the zoom");
+        assert!(t.window.get_sidebar_open(), "{modifier:?}+T hid the sidebar");
+        assert!(!t.window.global::<Screenshot>().get_active(), "{modifier:?}+Y took a screenshot");
+    }
+    for modifier in [Key::Meta, Key::Alt] {
+        for key in ["a", "c", "o", "n", "2"] {
+            press_with(&t, modifier, key);
+        }
+        assert!(!t.window.get_continuous(), "{modifier:?}+C switched modes");
+        assert_eq!(t.window.get_spread_mode(), 0, "{modifier:?}+2 changed the spread");
+    }
+
+    // Ctrl+End and Ctrl+Home are how other viewers go to the ends.
+    press_with(&t, Key::Control, Key::End);
+    assert_eq!(t.window.get_current_page(), 20);
+    press_with(&t, Key::Control, Key::Home);
+    assert_eq!(t.window.get_current_page(), 1);
+
+    // Option types a symbol on a Mac as AltGr does elsewhere, where Alt is
+    // no part of it.
+    press_with(&t, Key::Alt, "/");
+    assert_eq!(t.window.get_search_open(), cfg!(target_os = "macos"));
+    press(&t, Key::Escape);
+    let density = t.window.get_density();
+    press_with(&t, Key::AltGr, "+");
+    assert!(t.window.get_density() > density, "AltGr kept + from zooming");
 }

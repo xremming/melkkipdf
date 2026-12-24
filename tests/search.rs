@@ -888,7 +888,10 @@ fn a_slash_opens_the_search_and_n_steps_through_the_hits_from_the_document() {
     press(&t, "n", false);
     press(&t, "n", false);
     assert_eq!(t.window.get_search_current(), 0, "N did not wrap around");
+    let shift = || Key::Shift.into();
+    t.window.window().dispatch_event(WindowEvent::KeyPressed { text: shift() });
     press(&t, "N", false);
+    t.window.window().dispatch_event(WindowEvent::KeyReleased { text: shift() });
     assert_eq!(t.window.get_search_current(), 2);
     // The keys stayed with the document throughout.
     assert_eq!(t.window.get_search_text(), "ok");
