@@ -301,7 +301,7 @@ impl App {
     /// no outline yet to name them after.
     fn stored_bookmarks(&self, path: &Path) -> Rc<VecModel<BookmarkFlag>> {
         let bookmarks = self.store.borrow().bookmarks(path);
-        Rc::new(VecModel::from(flags(&bookmarks, &ModelRc::default())))
+        Rc::new(VecModel::from(flags(&bookmarks, &ModelRc::default(), None)))
     }
 
     /// Takes in every document whose worker has finished reading it.
@@ -368,6 +368,7 @@ impl App {
             vectorizer: self.vectorizer(loaded.doc),
         };
         let path = self.tabs.borrow()[index].path.clone();
+        let pages = info.pages_pt.len();
         let viewer = self.make_viewer(&window, &path, info.pages_pt, workers);
         viewer.set_links(info.links);
         viewer.set_outline_pages(outline.iter().map(|item| item.page).collect());
@@ -380,7 +381,7 @@ impl App {
             tab.cataloguer = Some(cataloguer);
             // The flags were shown before the outline arrived to name them.
             let bookmarks = self.store.borrow().bookmarks(&tab.path);
-            tab.bookmarks.set_vec(flags(&bookmarks, &tab.outline));
+            tab.bookmarks.set_vec(flags(&bookmarks, &tab.outline, Some(pages)));
         }
         if self.active.get() == Some(index) {
             // The search field works while the tab is loading, and showing the
@@ -415,6 +416,7 @@ impl App {
     ) -> Option<usize> {
         let window = self.window.upgrade()?;
         let id = self.allocate_id();
+        let pages = pages_pt.len();
         let viewer = self.make_viewer(&window, &path, pages_pt, spawn(id));
         viewer.set_outline_pages(outline.iter().map(|item| item.page).collect());
         let bookmarks = self.store.borrow().bookmarks(&path);
@@ -423,7 +425,7 @@ impl App {
             path,
             title,
             viewer: Some(viewer),
-            bookmarks: Rc::new(VecModel::from(flags(&bookmarks, &outline))),
+            bookmarks: Rc::new(VecModel::from(flags(&bookmarks, &outline, Some(pages)))),
             outline,
             return_page: None,
             loading: None,
@@ -722,7 +724,8 @@ impl App {
     fn set_flags(&self, index: usize, bookmarks: &[Bookmark]) {
         let tabs = self.tabs.borrow();
         let tab = &tabs[index];
-        tab.bookmarks.set_vec(flags(bookmarks, &tab.outline));
+        let pages = tab.viewer.as_ref().map(|viewer| viewer.page_count());
+        tab.bookmarks.set_vec(flags(bookmarks, &tab.outline, pages));
     }
 
     /// Goes to the flagged `page`, leaving the page being read as the place
@@ -1176,15 +1179,25 @@ const FLAG_MIN_LIGHTNESS: f64 = 0.6;
 /// The flags to draw for `bookmarks`, each named after the last entry of
 /// `outline` that starts on or before its page, since a flag has no name of
 /// its own and the heading is what the reader knows the page by.
-fn flags(bookmarks: &[Bookmark], outline: &ModelRc<OutlineItem>) -> Vec<BookmarkFlag> {
-    let pages: Vec<i32> = outline.iter().map(|item| item.page).collect();
+///
+/// Bookmarks past the last of the document's `pages`, once it is known how
+/// many there are, get no flag: there is no page to hang it on or to go to.
+/// They stay in the store, in case the document was only replaced by a
+/// shorter version for a while.
+fn flags(
+    bookmarks: &[Bookmark],
+    outline: &ModelRc<OutlineItem>,
+    pages: Option<usize>,
+) -> Vec<BookmarkFlag> {
+    let headings: Vec<i32> = outline.iter().map(|item| item.page).collect();
     bookmarks
         .iter()
+        .filter(|bookmark| pages.is_none_or(|pages| bookmark.page < pages))
         .map(|bookmark| {
             let page = bookmark.page as i32;
             // The first heading the page belongs to names it, as reading it
             // begins there.
-            let heading = viewer::headings_for(&pages, &[page])
+            let heading = viewer::headings_for(&headings, &[page])
                 .first()
                 .and_then(|&index| outline.row_data(index))
                 .map(|item| item.title.trim().to_owned())

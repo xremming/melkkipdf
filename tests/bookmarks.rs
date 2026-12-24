@@ -349,6 +349,34 @@ fn b_steps_through_flags_the_end_keeps_from_the_top() {
 }
 
 #[test]
+fn flags_past_the_end_of_a_document_grown_shorter_wait_for_it_to_grow_back() {
+    let t = tabs();
+    t.open("a.pdf", 60);
+    for page in ["3", "50"] {
+        t.viewer(0).go_to_page(page);
+        t.window.invoke_toggle_bookmark();
+    }
+    t.window.invoke_close_tab(0);
+
+    t.open("a.pdf", 10);
+    assert_eq!(flagged(&t), [2]);
+    // Stepping wraps around to the flag there is, rather than sticking at
+    // the last page on the way to the one there is not.
+    t.viewer(0).go_to_page("5");
+    t.window.invoke_bookmark_step(1);
+    assert_eq!(t.window.get_current_page(), 3);
+    assert_eq!(t.return_page(), Some(4));
+    // Flagging another page does not bring it back either.
+    t.viewer(0).go_to_page("7");
+    t.window.invoke_toggle_bookmark();
+    assert_eq!(flagged(&t), [2, 6]);
+    t.window.invoke_close_tab(0);
+
+    t.open("a.pdf", 60);
+    assert_eq!(flagged(&t), [2, 6, 49]);
+}
+
+#[test]
 fn stepping_with_no_flags_stays_put() {
     let t = tabs();
     t.open("a.pdf", 20);

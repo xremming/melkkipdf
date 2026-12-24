@@ -1060,6 +1060,11 @@ impl Viewer {
         inner.page_loc.get(page).map_or(0.0, |&(row, _)| row_render_scale(&inner, row))
     }
 
+    /// How many pages the document has.
+    pub fn page_count(&self) -> usize {
+        self.inner.borrow().pages_pt.len()
+    }
+
     /// The view choices to remember for this document.
     pub fn settings(&self) -> ViewSettings {
         let inner = self.inner.borrow();
