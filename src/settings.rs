@@ -2,13 +2,14 @@
 //! were open, between runs.
 //!
 //! Everything lives in one small JSON file under the platform's state
-//! directory. It is rewritten whole, through a temporary file renamed over the
-//! old one, so a crash mid-write leaves the previous version intact.
+//! directory. It is rewritten whole, through a temporary file synced and then
+//! renamed over the old one, so a crash or a power cut mid-write leaves the
+//! previous version intact.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -362,9 +363,7 @@ impl Store {
         if let Some(directory) = file.parent() {
             fs::create_dir_all(directory)?;
         }
-        let temporary = file.with_extension("json.tmp");
-        fs::write(&temporary, contents)?;
-        fs::rename(&temporary, file)?;
+        replace(file, &contents)?;
         self.dirty = false;
         Ok(())
     }
@@ -471,6 +470,26 @@ fn read(file: &Path) -> io::Result<Contents> {
     })
 }
 
+/// Writes `contents` over `file` so that a crash or a power cut leaves either
+/// the old file or the new one.
+fn replace(file: &Path, contents: &[u8]) -> io::Result<()> {
+    // Named after the process, so two that save at once never write the same.
+    let temporary = file.with_extension(format!("json.{}.tmp", std::process::id()));
+    let replaced = File::create(&temporary)
+        .and_then(|mut out| {
+            out.write_all(contents)?;
+            // Some file systems would otherwise let the new name reach the disk
+            // before what it names, and a power cut in between empties the file.
+            out.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, file));
+    if replaced.is_err() {
+        // No later process would write over it, as it has a name of its own.
+        let _ = fs::remove_file(&temporary);
+    }
+    replaced
+}
+
 /// Moves a garbled settings `file` out of the way of the next save.
 fn move_aside(file: &Path, reason: &str) -> io::Result<()> {
     let backup = backup_path(file);
@@ -501,7 +520,9 @@ fn backup_path(file: &Path) -> PathBuf {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{MAX_DOCUMENTS, PALETTE, SHAPES, Session, Shape, Store, flatpak_state_dir};
+    use super::{
+        MAX_DOCUMENTS, PALETTE, SHAPES, Session, Shape, Store, flatpak_state_dir, replace,
+    };
     use crate::{FitMode, Spread, ViewSettings};
 
     /// A fresh, empty directory for one test's settings file, removed again
@@ -781,6 +802,25 @@ mod tests {
 
         let loaded = Store::load(file);
         assert_eq!(loaded.session(), Session { tabs: vec!["/docs/a.pdf".into()], active: Some(0) });
+    }
+
+    #[test]
+    fn saving_leaves_no_temporary_file_behind() {
+        let directory = scratch("temporary");
+        // A directory in the file's place fails the rename, the last step.
+        let file = directory.join("documents.json");
+        std::fs::create_dir(&file).unwrap();
+        let names = || -> Vec<_> {
+            let entries = std::fs::read_dir(&directory.0).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        assert!(replace(&file, b"new").is_err());
+        assert_eq!(names(), ["documents.json"]);
+
+        std::fs::remove_dir(&file).unwrap();
+        replace(&file, b"new").unwrap();
+        assert_eq!(names(), ["documents.json"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
     }
 
     #[test]
