@@ -7,8 +7,10 @@
 //! because a socket file outlives an instance that crashed but its lock does
 //! not.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -52,7 +54,7 @@ impl Listener {
     /// Sends each later instance's documents to `requests` from a thread of
     /// its own, calling `wake` after each so the event loop takes them in.
     /// The lock goes with the thread, which lives as long as the app does.
-    pub fn serve(self, requests: Sender<Vec<String>>, wake: impl Fn() + Send + 'static) {
+    pub fn serve(self, requests: Sender<Vec<PathBuf>>, wake: impl Fn() + Send + 'static) {
         let Self { lock, socket } = self;
         thread::spawn(move || {
             let _lock = lock;
@@ -74,7 +76,7 @@ impl Listener {
 }
 
 /// Becomes the first instance, or hands `paths` to the one already running.
-pub fn claim(paths: &[String]) -> Claim {
+pub fn claim(paths: &[PathBuf]) -> Claim {
     let Some(directory) = directory() else {
         return Claim::Alone;
     };
@@ -87,7 +89,7 @@ pub fn claim(paths: &[String]) -> Claim {
     claim_in(&directory, paths, may_forward)
 }
 
-fn claim_in(directory: &Path, paths: &[String], may_forward: bool) -> Claim {
+fn claim_in(directory: &Path, paths: &[PathBuf], may_forward: bool) -> Claim {
     match try_claim(directory, paths, may_forward) {
         Ok(claim) => claim,
         Err(err) => {
@@ -97,7 +99,7 @@ fn claim_in(directory: &Path, paths: &[String], may_forward: bool) -> Claim {
     }
 }
 
-fn try_claim(directory: &Path, paths: &[String], may_forward: bool) -> io::Result<Claim> {
+fn try_claim(directory: &Path, paths: &[PathBuf], may_forward: bool) -> io::Result<Claim> {
     fs::create_dir_all(directory)?;
     // The lock file is never removed: an instance could otherwise lock a file
     // that has just been unlinked while another creates a fresh one.
@@ -148,7 +150,7 @@ fn launched_from_bundle() -> bool {
 
 /// Sends `paths` to the first instance. They are made absolute first, because
 /// that instance resolves relative paths against its own working directory.
-fn forward(socket: &Path, paths: &[String]) -> io::Result<()> {
+fn forward(socket: &Path, paths: &[PathBuf]) -> io::Result<()> {
     let started = Instant::now();
     let mut stream = loop {
         match UnixStream::connect(socket) {
@@ -159,8 +161,8 @@ fn forward(socket: &Path, paths: &[String]) -> io::Result<()> {
     };
     let mut request = Vec::new();
     for path in paths {
-        let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
-        request.extend_from_slice(path.to_string_lossy().as_bytes());
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        request.extend_from_slice(path.as_os_str().as_bytes());
         request.push(0);
     }
     stream.write_all(&request)
@@ -168,7 +170,7 @@ fn forward(socket: &Path, paths: &[String]) -> io::Result<()> {
 
 /// The paths a later instance sent, each ended by a NUL, which no path can
 /// contain.
-fn read_request(mut stream: UnixStream) -> io::Result<Vec<String>> {
+fn read_request(mut stream: UnixStream) -> io::Result<Vec<PathBuf>> {
     // macOS refuses the timeout on a socket whose peer has already closed,
     // as one that sends nothing does right away, but then reading cannot
     // block either.
@@ -178,12 +180,14 @@ fn read_request(mut stream: UnixStream) -> io::Result<Vec<String>> {
     Ok(request
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
         .collect())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -224,11 +228,13 @@ mod tests {
         let (requests, received) = mpsc::channel();
         listener.serve(requests, || {});
 
-        let paths = ["/docs/a.pdf".to_owned(), "b.pdf".to_owned()];
+        // The first name is not valid UTF-8, as one from an old archive.
+        let name = PathBuf::from(OsStr::from_bytes(b"/docs/caf\xe9.pdf"));
+        let paths = [name.clone(), "b.pdf".into()];
         assert!(matches!(claim_in(&directory.0, &paths, true), Claim::Forwarded));
 
         let relative = std::env::current_dir().unwrap().join("b.pdf");
-        let expected = vec!["/docs/a.pdf".to_owned(), relative.to_string_lossy().into_owned()];
+        let expected = vec![name, relative];
         assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
     }
 
@@ -240,7 +246,7 @@ mod tests {
         listener.serve(requests, || {});
 
         assert!(matches!(claim_in(&directory.0, &[], true), Claim::Forwarded));
-        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), Vec::<String>::new());
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), Vec::<PathBuf>::new());
     }
 
     #[test]

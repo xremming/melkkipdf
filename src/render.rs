@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -163,7 +163,7 @@ pub struct Loaded {
 /// Opens the document at `path` and reads it, or says why it cannot be shown.
 /// MuPDF opens one that needs a password without it, and then finds nothing
 /// on its pages.
-fn open(path: &str) -> Result<(Document, DocumentInfo), String> {
+fn open(path: &Path) -> Result<(Document, DocumentInfo), String> {
     let document = Document::open(path).map_err(|err| err.to_string())?;
     if document.needs_password().map_err(|err| err.to_string())? {
         return Err("it needs a password".into());
@@ -224,7 +224,7 @@ fn read_info(document: &Document, name: &str) -> Result<DocumentInfo, Error> {
     let mut outline = Vec::new();
     match read_outline(document) {
         Ok(outlines) => flatten(&outlines, 0, &mut outline),
-        Err(err) => eprintln!("Failed to read the outline of {name}: {err}."),
+        Err(err) => log!("Failed to read the outline of {name}: {err}."),
     }
     Ok(DocumentInfo { pages_pt, outline, links })
 }
@@ -367,8 +367,8 @@ pub fn capped_scale(width_pt: f32, height_pt: f32, scale: f32) -> f32 {
 }
 
 /// The document's file name, which names it in messages to the reader.
-fn display_name(path: &str) -> String {
-    Path::new(path).file_name().map_or_else(|| path.into(), |name| name.to_string_lossy().into())
+fn display_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
 /// The bytes a rendered page takes in memory.
@@ -385,7 +385,7 @@ pub fn buffer_bytes(width: u32, height: u32) -> usize {
 /// page is tagged with `doc`, because each open tab has a worker of its own
 /// and all of them report through the one window.
 pub fn spawn(
-    path: String,
+    path: PathBuf,
     doc: i32,
     window: Weak<MainWindow>,
     loaded: Sender<Loaded>,
@@ -711,13 +711,13 @@ pub enum ThumbRequest {
 /// epoch-dropped), and each is rendered at most once. Results arrive via the
 /// window's `thumbnail-rendered` and `preview-rendered` callbacks, tagged
 /// with `doc` like the pages of [`spawn`].
-pub fn spawn_thumbnails(path: String, doc: i32, window: Weak<MainWindow>) -> Sender<ThumbRequest> {
+pub fn spawn_thumbnails(path: PathBuf, doc: i32, window: Weak<MainWindow>) -> Sender<ThumbRequest> {
     let (sender, receiver) = mpsc::channel::<ThumbRequest>();
     thread::spawn(move || {
         let name = display_name(&path);
         // The page renderer opens the same file and tells the reader when it
         // cannot, so a failure here is only logged.
-        let document = match Document::open(&path) {
+        let document = match Document::open(path.as_path()) {
             Ok(document) => document,
             Err(err) => {
                 log!("Failed to open {name} for thumbnails: {err}.");

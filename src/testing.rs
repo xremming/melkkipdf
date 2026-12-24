@@ -539,7 +539,7 @@ impl Tabs {
     /// Starts opening a real file, leaving its tab loading until
     /// [`Tabs::finish_loading`].
     pub fn start_opening(&self, path: &Path) {
-        self.app.open(path.to_string_lossy().into_owned());
+        self.app.open(path.to_path_buf());
     }
 
     /// Waits for every document still loading to be read, and takes each in

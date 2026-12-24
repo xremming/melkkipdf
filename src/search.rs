@@ -6,6 +6,7 @@
 //! keystroke, and each hit can be outlined on its page without asking MuPDF
 //! again.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -447,7 +448,7 @@ impl Drop for IndexHandle {
 /// the window's `text-indexed` callback after each, tagged with `doc`. A page
 /// whose text cannot be read counts as having none.
 pub fn spawn_indexer(
-    path: String,
+    path: PathBuf,
     doc: i32,
     window: Weak<MainWindow>,
     sender: Sender<Indexed>,
@@ -455,10 +456,10 @@ pub fn spawn_indexer(
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     thread::spawn(move || {
-        let document = match Document::open(&path) {
+        let document = match Document::open(path.as_path()) {
             Ok(document) => document,
             Err(err) => {
-                log!("Failed to open {path} for searching: {err}.");
+                log!("Failed to open {} for searching: {err}.", path.display());
                 return;
             }
         };
@@ -471,7 +472,7 @@ pub fn spawn_indexer(
                 return;
             }
             batch.push(read_page(&document, index).unwrap_or_else(|err| {
-                log!("Failed to read the text of page {} of {path}: {err}.", index + 1);
+                log!("Failed to read the text of page {} of {}: {err}.", index + 1, path.display());
                 PageText::default()
             }));
             if last_sent.elapsed() >= INDEX_BATCH || index + 1 == count {

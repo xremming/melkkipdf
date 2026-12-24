@@ -46,6 +46,7 @@ struct StateFile {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct DocumentEntry {
+    #[serde(with = "stored_path")]
     path: PathBuf,
     /// Seconds since the Unix epoch, used to drop the least recently opened
     /// documents once there are too many.
@@ -117,8 +118,67 @@ pub const PALETTE: [(&str, u16); 6] =
 /// The tabs that were open, in order, and which of them was shown.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(with = "stored_paths")]
     pub tabs: Vec<PathBuf>,
     pub active: Option<usize>,
+}
+
+/// How a path is written: as a string when it is valid UTF-8, which nearly
+/// every one is, and otherwise as serde writes an [`OsString`], its bytes as
+/// numbers under the name `Unix`, since a JSON string cannot hold them.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredPath {
+    Text(String),
+    Raw(OsString),
+}
+
+impl From<&PathBuf> for StoredPath {
+    fn from(path: &PathBuf) -> Self {
+        match path.to_str() {
+            Some(text) => Self::Text(text.to_owned()),
+            None => Self::Raw(path.clone().into_os_string()),
+        }
+    }
+}
+
+impl From<StoredPath> for PathBuf {
+    fn from(path: StoredPath) -> Self {
+        match path {
+            StoredPath::Text(text) => text.into(),
+            StoredPath::Raw(raw) => raw.into(),
+        }
+    }
+}
+
+mod stored_path {
+    use super::{Deserialize, PathBuf, Serialize, StoredPath};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &PathBuf, serializer: S) -> Result<S::Ok, S::Error> {
+        StoredPath::from(path).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        StoredPath::deserialize(deserializer).map(PathBuf::from)
+    }
+}
+
+mod stored_paths {
+    use super::{Deserialize, PathBuf, StoredPath};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(paths.iter().map(StoredPath::from))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let paths = Vec::<StoredPath>::deserialize(deserializer)?;
+        Ok(paths.into_iter().map(PathBuf::from).collect())
+    }
 }
 
 /// The remembered settings, loaded from and saved to one file. Changes are
@@ -399,15 +459,12 @@ impl Store {
         self.merge_into(&mut documents);
         let session = if self.changes.session { self.session.clone() } else { stored.session };
         forget_oldest(&mut documents, self.session.tabs.iter().chain(&session.tabs));
-        // A path that is not valid UTF-8 cannot be written as a JSON string, so
-        // such a document is not remembered rather than failing the whole save.
-        let mut entries: Vec<DocumentEntry> =
-            documents.values().filter(|entry| entry.path.to_str().is_some()).cloned().collect();
+        let mut entries: Vec<DocumentEntry> = documents.values().cloned().collect();
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         let state = StateFile {
             version: VERSION,
             documents: entries,
-            session: saveable(&session),
+            session,
             image_filters: if self.changes.image_filters {
                 self.image_filters
             } else {
@@ -458,23 +515,6 @@ impl Store {
 
 fn by_path(entries: Vec<DocumentEntry>) -> HashMap<PathBuf, DocumentEntry> {
     entries.into_iter().map(|entry| (entry.path.clone(), entry)).collect()
-}
-
-/// `session` without the tabs whose paths cannot be written. Dropping a tab
-/// moves the ones after it down, so the active index has to follow its tab, or
-/// go if the tab itself was dropped.
-fn saveable(session: &Session) -> Session {
-    let mut saved = Session::default();
-    for (index, tab) in session.tabs.iter().enumerate() {
-        if tab.to_str().is_none() {
-            continue;
-        }
-        if session.active == Some(index) {
-            saved.active = Some(saved.tabs.len());
-        }
-        saved.tabs.push(tab.clone());
-    }
-    saved
 }
 
 /// Drops the least recently opened documents beyond [`MAX_DOCUMENTS`],
@@ -913,20 +953,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_active_tab_follows_it_past_an_unsaveable_path() {
+    fn a_path_that_is_not_utf8_loads_back() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        let directory = scratch("active");
+        let directory = scratch("raw");
         let file = directory.join("documents.json");
-        let unsaveable = PathBuf::from(OsStr::from_bytes(b"/docs/\xff.pdf"));
+        let raw = PathBuf::from(OsStr::from_bytes(b"/docs/caf\xe9.pdf"));
+        let plain = PathBuf::from("/docs/caf\u{e9}.pdf");
+        let session = Session { tabs: vec![raw.clone(), plain.clone()], active: Some(1) };
         let mut store = Store::load(file.clone());
-        store
-            .set_session(Session { tabs: vec![unsaveable, "/docs/a.pdf".into()], active: Some(1) });
+        store.update(&raw, custom());
+        store.toggle_bookmark(&plain, 3);
+        store.set_session(session.clone());
         store.save().unwrap();
 
-        let loaded = Store::load(file);
-        assert_eq!(loaded.session(), Session { tabs: vec!["/docs/a.pdf".into()], active: Some(0) });
+        let loaded = Store::load(file.clone());
+        assert_eq!(loaded.session(), session);
+        assert_eq!(loaded.document(&raw), Some(custom()));
+        assert_eq!(pages(&loaded, &plain), [3]);
+
+        // The other paths are the plain strings they always were.
+        let contents: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(contents["session"]["tabs"][1], "/docs/caf\u{e9}.pdf");
+        assert_eq!(contents["session"]["tabs"][0]["Unix"][9], 0xe9);
     }
 
     fn pages(store: &Store, path: &Path) -> Vec<usize> {

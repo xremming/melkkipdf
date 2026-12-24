@@ -108,7 +108,7 @@ impl FileDrag {
 /// viewer to take over its channel.
 struct Loading {
     /// The path as it was asked for, which the messages about it name.
-    path: String,
+    path: PathBuf,
     pages: Sender<WorkerMessage>,
     control: RenderControl,
 }
@@ -264,18 +264,16 @@ impl App {
     /// freeze the window, and the tab says it is loading until the worker
     /// reports back (see [`App::receive_loads`]). A document that cannot be
     /// read then has its tab closed and the error shown.
-    pub(crate) fn open(&self, path: String) -> Option<usize> {
+    pub(crate) fn open(&self, path: PathBuf) -> Option<usize> {
         let window = self.window.upgrade()?;
 
-        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if let Some(index) = self.find(&canonical) {
             self.select(index);
             return Some(index);
         }
 
-        let title = Path::new(&path)
-            .file_name()
-            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+        let title = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
         let id = self.allocate_id();
         let (pages, control) = render::spawn(
             path.clone(),
@@ -329,12 +327,15 @@ impl App {
         let info = match loaded.result {
             Ok(info) if !info.pages_pt.is_empty() => info,
             Ok(_) => {
-                self.notify(&format!("Failed to open {}, which has no pages.", loading.path));
+                self.notify(&format!(
+                    "Failed to open {}, which has no pages.",
+                    loading.path.display()
+                ));
                 self.close(index);
                 return;
             }
             Err(err) => {
-                self.notify(&format!("Failed to open {}: {err}.", loading.path));
+                self.notify(&format!("Failed to open {}: {err}.", loading.path.display()));
                 self.close(index);
                 return;
             }
@@ -885,7 +886,7 @@ impl App {
                 log!("Not reopening {}, which no longer exists.", path.display());
                 continue;
             }
-            let opened = self.open(path.to_string_lossy().into_owned());
+            let opened = self.open(path.clone());
             if session.active == Some(index) {
                 active = opened;
             }
@@ -968,7 +969,7 @@ impl App {
                         if let Some(app) = app.upgrade() {
                             let dropped = std::mem::take(&mut *app.dropped.borrow_mut());
                             for path in dropped {
-                                app.open(path.to_string_lossy().into_owned());
+                                app.open(path);
                             }
                         }
                     });
@@ -980,7 +981,7 @@ impl App {
     /// Opens each document another instance was asked to open in a new tab,
     /// and brings the window forward, since the reader has just asked for it.
     /// Asking with no documents only brings the window forward.
-    pub(crate) fn open_requested(&self, paths: Vec<String>) {
+    pub(crate) fn open_requested(&self, paths: Vec<PathBuf>) {
         for path in paths {
             self.open(path);
         }
@@ -1007,7 +1008,7 @@ impl App {
             );
             let file = dialog.set_title("Open Document").pick_file().await;
             if let Some(file) = file {
-                app.open(file.path().to_string_lossy().into_owned());
+                app.open(file.path().to_path_buf());
             }
         });
     }
@@ -1024,7 +1025,7 @@ fn sync_text_input(window: &MainWindow) {
 /// `paths` (or an empty window with the open button when there are none) and
 /// runs the event loop until the window closes. When the viewer is already
 /// running, `paths` open as tabs in its window instead.
-pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
+pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     let (listener, beside) = match instance::claim(&paths) {
         instance::Claim::First(listener) => (Some(listener), false),
@@ -1057,7 +1058,7 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
     macos::on_open_document({
         let app = app.clone();
         move |path| {
-            app.open(path.to_string_lossy().into_owned());
+            app.open(path);
         }
     });
 

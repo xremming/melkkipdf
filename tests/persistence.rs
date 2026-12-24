@@ -165,3 +165,30 @@ fn how_the_images_are_listed_is_remembered_across_runs() {
     assert!(!t.window.get_hide_small_images());
     assert!(t.window.get_group_repeated_images());
 }
+
+// Only here, as macOS has no files with such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_document_whose_name_is_not_utf8_opens_and_reopens() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = Scratch::new("raw-name");
+    let settings = directory.join("documents.json");
+    let document = directory.join(OsStr::from_bytes(b"caf\xe9.pdf"));
+    write_pdf(&directory.join("plain.pdf"), 6);
+    std::fs::rename(directory.join("plain.pdf"), &document).unwrap();
+
+    {
+        let run = run_with(&settings);
+        run.open_file(&document);
+        assert_eq!(run.titles(), ["caf\u{fffd}.pdf"]);
+        run.viewer(0).go_to_page("4");
+        run.save();
+    }
+
+    let run = run_with(&settings);
+    run.restore();
+    assert_eq!(run.titles(), ["caf\u{fffd}.pdf"]);
+    assert_eq!(run.window.get_current_page(), 4);
+}

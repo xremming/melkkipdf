@@ -11,6 +11,7 @@
 //! sees. It runs on whichever thread owns the page.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,7 +246,7 @@ impl Drop for CatalogueHandle {
 /// A page whose images cannot be read counts as having none. It is a
 /// thread apart from the indexer so that searching never waits on it.
 pub fn spawn_cataloguer(
-    path: String,
+    path: PathBuf,
     doc: i32,
     window: Weak<MainWindow>,
     sender: Sender<Catalogued>,
@@ -253,10 +254,10 @@ pub fn spawn_cataloguer(
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     thread::spawn(move || {
-        let document = match Document::open(&path) {
+        let document = match Document::open(path.as_path()) {
             Ok(document) => document,
             Err(err) => {
-                log!("Failed to open {path} for its images: {err}.");
+                log!("Failed to open {} for its images: {err}.", path.display());
                 return;
             }
         };
@@ -270,7 +271,11 @@ pub fn spawn_cataloguer(
             }
             let spots = document.load_page(index).and_then(|page| spots_on(&page));
             batch.push(spots.unwrap_or_else(|err| {
-                log!("Failed to read the images of page {} of {path}: {err}.", index + 1);
+                log!(
+                    "Failed to read the images of page {} of {}: {err}.",
+                    index + 1,
+                    path.display()
+                );
                 Vec::new()
             }));
             if last_sent.elapsed() >= CATALOGUE_BATCH || index + 1 == count {
