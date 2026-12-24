@@ -629,29 +629,106 @@ fn stepping_keeps_the_current_hit_in_view_in_the_list() {
     press(&t, "f", false);
     assert_eq!(t.window.get_search_results().row_count(), 60);
 
-    let list = ElementHandle::find_by_element_id(&t.window, "MainWindow::search-list")
-        .next()
-        .expect("no results list");
-    let list_top = list.absolute_position().y;
-    let list_bottom = list_top + list.size().height;
-    let current_row_in_view = || {
-        ElementHandle::find_by_element_id(&t.window, "MainWindow::search-result")
-            .filter(|row| row.accessible_item_selected() == Some(true))
-            .any(|row| {
-                let top = row.absolute_position().y;
-                top >= list_top && top + row.size().height <= list_bottom
-            })
-    };
-    assert!(current_row_in_view(), "the first hit is not in view");
+    assert!(current_result_in_view(&t), "the first hit is not in view");
 
     // Up from the first hit goes round to the last, far down the list, and
     // Down from there back to the top.
     press(&t, Key::UpArrow, false);
     assert_eq!(t.window.get_search_current(), 59);
-    assert!(current_row_in_view(), "the list did not scroll down to the last hit");
+    assert!(current_result_in_view(&t), "the list did not scroll down to the last hit");
     press(&t, Key::DownArrow, false);
     assert_eq!(t.window.get_search_current(), 0);
-    assert!(current_row_in_view(), "the list did not scroll back up to the first hit");
+    assert!(current_result_in_view(&t), "the list did not scroll back up to the first hit");
+}
+
+/// Turns the wheel down over the results list, and says whether the current
+/// hit's row is still in view in it.
+fn scroll_results_down(t: &Tabs) -> bool {
+    let list = ElementHandle::find_by_element_id(&t.window, "MainWindow::search-list")
+        .next()
+        .expect("no results list");
+    let (place, size) = (list.absolute_position(), list.size());
+    let position =
+        slint::LogicalPosition::new(place.x + size.width / 2.0, place.y + size.height / 2.0);
+    t.window.window().dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.0,
+        delta_y: -900.0,
+    });
+    current_result_in_view(t)
+}
+
+fn current_result_in_view(t: &Tabs) -> bool {
+    let list = ElementHandle::find_by_element_id(&t.window, "MainWindow::search-list")
+        .next()
+        .expect("no results list");
+    let top = list.absolute_position().y;
+    let bottom = top + list.size().height;
+    ElementHandle::find_by_element_id(&t.window, "MainWindow::search-result")
+        .filter(|row| row.accessible_item_selected() == Some(true))
+        .any(|row| {
+            let row_top = row.absolute_position().y;
+            row_top >= top && row_top + row.size().height <= bottom
+        })
+}
+
+#[test]
+fn a_new_search_shows_its_current_hit_in_the_list() {
+    let line: &[&str] = &["A line to find"];
+    let (_directory, t) = shown_with_text("search-list-new", &[line; 60]);
+    press(&t, "f", true);
+    press(&t, "f", false);
+    assert!(!scroll_results_down(&t), "the list did not scroll");
+    // The current hit is again the first, as it was for the letter before.
+    press(&t, "i", false);
+    wait(150);
+    assert_eq!(t.window.get_search_current(), 0);
+    assert_eq!(t.window.get_search_results().row_count(), 60);
+    assert!(current_result_in_view(&t), "the list stayed scrolled away");
+}
+
+#[test]
+fn a_hit_far_down_the_list_is_shown_in_it_from_the_first_key() {
+    let pages = timetable();
+    let pages: Vec<&[&str]> = pages.iter().map(Vec::as_slice).collect();
+    let t = Tabs::new();
+    t.open("a.pdf", pages.len());
+    t.window.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
+    t.window.show().unwrap();
+    t.index_text(0, &pages);
+    t.viewer(0).go_to_page("40");
+    press(&t, "f", true);
+    press(&t, "t", false);
+    wait(150);
+    assert!(t.window.get_search_current() > 500);
+    assert!(current_result_in_view(&t), "the list does not show the current hit");
+    // Nor does the list lose it as the search narrows and its rows change.
+    press(&t, "r", false);
+    wait(150);
+    assert_eq!(t.window.get_search_results().row_count(), 3);
+    assert_eq!(t.window.get_current_page(), 50);
+    assert!(current_result_in_view(&t), "the list does not show the current hit");
+}
+
+#[test]
+fn a_tab_does_not_take_over_the_scroll_offset_of_anothers_results() {
+    let line: &[&str] = &["ok here"];
+    let t = Tabs::new();
+    for title in ["a.pdf", "b.pdf"] {
+        t.open(title, 60);
+    }
+    t.window.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
+    t.window.show().unwrap();
+    t.window.set_search_open(true);
+    for tab in 0..2 {
+        t.index_text(tab, &[line; 60]);
+        t.viewer(tab).search_edited("ok");
+    }
+    wait(150);
+    assert!(!scroll_results_down(&t), "the list did not scroll");
+    t.window.invoke_select_tab(0);
+    assert_eq!(t.window.get_search_current(), 0);
+    assert!(current_result_in_view(&t), "the list stayed scrolled as the other tab's was");
 }
 
 #[test]

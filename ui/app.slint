@@ -72,12 +72,10 @@ export struct PageEntry {
 // One search hit in the results list: its 0-based page, and the text found
 // with some of the text before and after it. `page-hits` is how many hits its
 // page has on the page's first hit, and 0 on the rest, so the list heads each
-// page's hits once. `headings` is how many page headings the list has down to
-// and including this hit's own, so the list can tell where the hit sits.
+// page's hits once.
 export struct SearchResult {
     page: int,
     page-hits: int,
-    headings: int,
     before: string,
     found: string,
     after: string,
@@ -1068,29 +1066,18 @@ export component MainWindow inherits Window {
     property <length> search-heading-gap: 6px;
 
     // Keeps the current hit, with its page's heading if it has one, in view
-    // in the results list. The list only builds the rows it shows, so where
-    // the hit sits is worked out from the headings above it.
+    // in the results list. Also invoked from Rust when a new search or
+    // another tab puts other results in the list, as the current hit's index
+    // is then often the same as before. A list without a current hit starts
+    // from its top.
     changed search-current => {
-        if (root.search-current >= 0 && root.search-current < root.search-results.length) {
-            let result = root.search-results[root.search-current];
-            let bottom = (root.search-current + 1) * root.search-row-height
-                + result.headings * root.search-heading-height
-                + (result.headings - 1) * root.search-heading-gap;
-            let top = bottom - root.search-row-height
-                - (result.page-hits > 0 ? root.search-heading-height : 0px);
-            let view-bottom = search-list.visible-height - search-list.content-y;
-            if (top < -search-list.content-y) {
-                search-list.content-y = -top;
-            } else if (top > view-bottom + search-list.visible-height) {
-                // A hit more than a screen below goes to the top rather than
-                // the bottom. The list places a far-off row by the average
-                // height of the rows it has built, rounded down, so a row
-                // meant for the bottom edge can land just past it, while one
-                // meant for the top lands there or a little below.
-                search-list.content-y = -top;
-            } else if (bottom > view-bottom) {
-                search-list.content-y = search-list.visible-height - bottom;
-            }
+        root.show-current-result();
+    }
+    public function show-current-result() {
+        if (root.search-current < 0) {
+            search-list.content-y = 0;
+        } else {
+            search-list.ensure-row-visible(root.search-current, ScrollBehavior.instant);
         }
     }
 

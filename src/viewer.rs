@@ -1113,6 +1113,9 @@ impl Viewer {
             window.set_search_mode(self.search.borrow().mode.index());
         }
         self.publish_search();
+        if let Some(window) = self.window() {
+            window.invoke_show_current_result();
+        }
         self.publish_images();
         let scroll_px = self.inner.borrow().scroll_px;
         self.show_offset(scroll_px);
@@ -2673,7 +2676,6 @@ impl Viewer {
         let rows: Vec<SearchResult> = {
             let search = self.search.borrow();
             let hits = &search.hits;
-            let mut headings = 0;
             hits.iter()
                 .enumerate()
                 .map(|(index, hit)| {
@@ -2693,7 +2695,6 @@ impl Viewer {
                     // together and only its first carries the count.
                     let first_on_page = index == 0 || hits[index - 1].page != hit.page;
                     let page_hits = if first_on_page {
-                        headings += 1;
                         hits[index..].iter().take_while(|h| h.page == hit.page).count()
                     } else {
                         0
@@ -2701,7 +2702,6 @@ impl Viewer {
                     SearchResult {
                         page: hit.page as i32,
                         page_hits: page_hits as i32,
-                        headings,
                         before: snippet.before.into(),
                         found: snippet.found.into(),
                         after: snippet.after.into(),
@@ -2713,6 +2713,9 @@ impl Viewer {
         self.show_current_hit();
         if let Some(index) = jump_to {
             self.go_to_hit(index);
+            if let Some(window) = self.window() {
+                window.invoke_show_current_result();
+            }
         }
     }
 
