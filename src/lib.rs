@@ -1243,8 +1243,9 @@ impl App {
         }
     }
 
-    /// Opens each document another instance was asked to open in a new tab,
-    /// and brings the window forward, since the reader has just asked for it.
+    /// Opens each document another instance, or on macOS this one, was asked
+    /// to open in a new tab, and brings the window forward, out of the Dock if
+    /// it is there, since the reader has just asked for it.
     /// Asking with no documents only brings the window forward.
     pub(crate) fn open_requested(&self, paths: Vec<PathBuf>) {
         for path in paths {
@@ -1323,7 +1324,7 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     macos::handle_app_events(
         {
             let app = app.clone();
-            move |path| app.open(path)
+            move |path| app.open_requested(vec![path])
         },
         {
             let app = app.clone();
