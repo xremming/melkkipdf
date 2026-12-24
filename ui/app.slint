@@ -20,11 +20,13 @@ export global PageLayout {
 // Taking a screenshot. While `active`, a press on a page takes a screenshot
 // of it, or of the part of it dragged over, instead of selecting text. The
 // outline is in points from the corner of `page`, which Rust sets as the
-// drag goes and leaves where the shot was taken, to flash there.
+// drag goes and leaves where the shot was taken, to flash there: `flashing`
+// from the moment it is taken, and `lit` at first, until it starts to fade.
 export global Screenshot {
     in-out property <bool> active;
     in-out property <bool> dragging;
     in-out property <bool> flashing;
+    in-out property <bool> lit;
     in-out property <int> page: -1;
     in-out property <float> x;
     in-out property <float> y;
@@ -243,7 +245,7 @@ component PageImageView inherits Rectangle {
     // is taken: it fills with a strong blue at once and fades out from
     // there. Only the fade is animated, so a new drag's outline appears
     // at once; a white flash would not show on paper.
-    if (Screenshot.dragging || Screenshot.flashing) && Screenshot.page == entry.page: Rectangle {
+    if (Screenshot.dragging || Screenshot.flashing) && Screenshot.page == entry.page: outline := Rectangle {
         x: Screenshot.x * density * 1px;
         y: Screenshot.y * density * 1px;
         width: Screenshot.width * density * 1px;
@@ -252,6 +254,9 @@ component PageImageView inherits Rectangle {
         border-width: 2px;
         border-color: #3390ff;
         states [
+            lit when Screenshot.lit: {
+                background: #3390ffb3;
+            }
             flashed when Screenshot.flashing: {
                 background: #3390ffb3;
                 opacity: 0;
@@ -872,6 +877,13 @@ export component MainWindow inherits Window {
         running: root.copied-row-lit;
         triggered => {
             root.copied-row-lit = false;
+        }
+    }
+    Timer {
+        interval: 40ms;
+        running: Screenshot.lit;
+        triggered => {
+            Screenshot.lit = false;
         }
     }
 

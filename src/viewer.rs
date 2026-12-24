@@ -636,6 +636,15 @@ fn show_area(shot: &Screenshot<'_>, page: usize, area: Area) {
     shot.set_height(area.height);
 }
 
+/// Flashes the window's screenshot outline where it is. It is lit first, for
+/// the window to draw it once before it fades: an outline that comes into
+/// being already fading has nothing to fade from and never shows.
+fn flash(shot: &Screenshot<'_>) {
+    shot.set_dragging(false);
+    shot.set_flashing(true);
+    shot.set_lit(true);
+}
+
 /// Which areas a page's slot is overlaid with.
 #[derive(Clone, Copy)]
 enum Overlay {
@@ -2376,8 +2385,7 @@ impl Viewer {
         {
             let shot = window.global::<Screenshot>();
             show_area(&shot, page, bounds);
-            shot.set_dragging(false);
-            shot.set_flashing(true);
+            flash(&shot);
         }
     }
 
@@ -2993,8 +3001,7 @@ impl Viewer {
         if let Some(window) = self.window() {
             let shot = window.global::<Screenshot>();
             show_area(&shot, capture.page, area);
-            shot.set_dragging(false);
-            shot.set_flashing(true);
+            flash(&shot);
             shot.set_active(false);
         }
     }
@@ -3027,6 +3034,7 @@ impl Viewer {
         show_area(&shot, capture.page, area);
         shot.set_dragging(true);
         shot.set_flashing(false);
+        shot.set_lit(false);
     }
 
     /// Lets the selection go.

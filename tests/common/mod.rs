@@ -4,6 +4,8 @@
 //! it, so what one file leaves unused is not dead code.
 #![allow(dead_code)]
 
+pub mod pointer;
+
 use std::path::{Path, PathBuf};
 
 use mupdf::Size;

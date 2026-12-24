@@ -8,7 +8,10 @@
 
 mod common;
 
-use common::{Embedded, Scratch, stream_object, write_image_pdf, write_raw_pdf};
+use std::time::Duration;
+
+use common::{Embedded, Scratch, pointer, stream_object, write_image_pdf, write_raw_pdf};
+use i_slint_backend_testing::{ElementHandle, mock_elapsed_time};
 use melkkipdf::testing::{Area, Harness, ImageRowView, Screenshot, Tabs, ThumbRequest};
 use slint::{ComponentHandle, Model};
 
@@ -160,6 +163,40 @@ fn a_click_copies_the_image_as_embedded_and_flashes_it_on_its_page() {
     assert_eq!(h.screenshot_outline(), Some((0, bounds, true)));
     // The screenshot mode is not touched by it.
     assert!(!h.window.global::<Screenshot>().get_active());
+}
+
+#[test]
+fn the_outline_of_a_copied_image_shows_before_it_fades() {
+    let directory = Scratch::new("images-flash");
+    let path = directory.join("picture.pdf");
+    write_image_pdf(&path, &[&[Embedded::at(72.0, 72.0, 200.0, 100.0, (800, 400))]]);
+    let t = Tabs::new();
+    t.open_file(&path);
+    t.finish_cataloguing();
+    pointer::show(&t);
+    let opacity = || {
+        ElementHandle::find_by_element_id(&t.window, "PageImageView::outline")
+            .next()
+            .map_or(0.0, |outline| outline.computed_opacity())
+    };
+    assert_eq!(opacity(), 0.0);
+
+    // Copying it again flashes it again.
+    for _ in 0..2 {
+        t.viewer(0).copy_image(0);
+        assert_eq!(opacity(), 1.0, "the outline is not lit");
+        // Frame by frame, it is lit for a few and then fades over many.
+        let frames: Vec<f32> = (0..50)
+            .map(|_| {
+                mock_elapsed_time(Duration::from_millis(16));
+                opacity()
+            })
+            .collect();
+        assert!(frames.is_sorted_by(|a, b| a >= b), "the outline flickers: {frames:?}");
+        let fading = frames.iter().filter(|&&opacity| opacity > 0.0 && opacity < 1.0).count();
+        assert!(fading > 20, "the outline does not fade: {frames:?}");
+        assert_eq!(opacity(), 0.0, "the outline stayed");
+    }
 }
 
 #[test]
