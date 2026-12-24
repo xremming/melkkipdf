@@ -4,6 +4,10 @@
 //! [`Viewer`]; the `testing` feature exposes a headless [`testing::Harness`] that
 //! drives it without an event loop for integration tests.
 
+// First, as its macro is only seen by the modules after it.
+#[macro_use]
+mod log;
+
 #[cfg(unix)]
 mod clipboard;
 mod color;
@@ -867,7 +871,7 @@ impl App {
         }
         store.set_session(session);
         if let Err(err) = store.save() {
-            eprintln!("Failed to save settings: {err}.");
+            log!("Failed to save settings: {err}.");
         }
     }
 
@@ -878,7 +882,7 @@ impl App {
         let mut active = None;
         for (index, path) in session.tabs.iter().enumerate() {
             if !path.exists() {
-                eprintln!("Not reopening {}, which no longer exists.", path.display());
+                log!("Not reopening {}, which no longer exists.", path.display());
                 continue;
             }
             let opened = self.open(path.to_string_lossy().into_owned());
@@ -895,7 +899,7 @@ impl App {
     /// to open, and logs it. The message goes away by itself after a while, or
     /// when clicked, and a newer one replaces it.
     pub(crate) fn notify(&self, message: &str) {
-        eprintln!("{message}");
+        log!("{message}");
         let Some(window) = self.window.upgrade() else {
             return;
         };

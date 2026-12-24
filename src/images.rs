@@ -256,7 +256,7 @@ pub fn spawn_cataloguer(
         let document = match Document::open(&path) {
             Ok(document) => document,
             Err(err) => {
-                eprintln!("Failed to open {path} for its images: {err}.");
+                log!("Failed to open {path} for its images: {err}.");
                 return;
             }
         };
@@ -270,7 +270,7 @@ pub fn spawn_cataloguer(
             }
             let spots = document.load_page(index).and_then(|page| spots_on(&page));
             batch.push(spots.unwrap_or_else(|err| {
-                eprintln!("Failed to read the images of page {} of {path}: {err}.", index + 1);
+                log!("Failed to read the images of page {} of {path}: {err}.", index + 1);
                 Vec::new()
             }));
             if last_sent.elapsed() >= CATALOGUE_BATCH || index + 1 == count {

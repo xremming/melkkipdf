@@ -141,7 +141,7 @@ impl Store {
         match directory {
             Some(directory) => Self::load(directory.join(FILE_NAME)),
             None => {
-                eprintln!("Found no directory to keep settings in, so they will not be saved.");
+                log!("Found no directory to keep settings in, so they will not be saved.");
                 Self::in_memory()
             }
         }
@@ -171,7 +171,7 @@ impl Store {
             Ok(contents) => contents,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return store,
             Err(err) => {
-                eprintln!("Failed to read settings from {}: {err}.", file.display());
+                log!("Failed to read settings from {}: {err}.", file.display());
                 return store;
             }
         };
@@ -185,7 +185,7 @@ impl Store {
         if let Ok(Versioned { version }) = serde_json::from_slice(&contents)
             && version > VERSION
         {
-            eprintln!(
+            log!(
                 "Settings in {} come from a newer version, so they are left alone and nothing \
                  is remembered this run.",
                 file.display()
@@ -209,13 +209,13 @@ impl Store {
             }
             Err(err) => {
                 let backup = backup_path(&file);
-                eprintln!(
+                log!(
                     "Settings in {} are unreadable ({err}), so they were moved to {}.",
                     file.display(),
                     backup.display()
                 );
                 if let Err(err) = fs::rename(&file, &backup) {
-                    eprintln!("Failed to move the unreadable settings aside: {err}.");
+                    log!("Failed to move the unreadable settings aside: {err}.");
                 }
             }
         }

@@ -81,7 +81,7 @@ impl Clipboard {
             *system = match arboard::Clipboard::new() {
                 Ok(clipboard) => Connection::Open(clipboard),
                 Err(err) => {
-                    eprintln!("The clipboard could not be reached: {err}.");
+                    log!("The clipboard could not be reached: {err}.");
                     Connection::Unreachable
                 }
             };
@@ -89,7 +89,7 @@ impl Clipboard {
         if let Connection::Open(clipboard) = &mut *system
             && let Err(err) = put(clipboard)
         {
-            eprintln!("Copying to the clipboard failed: {err}.");
+            log!("Copying to the clipboard failed: {err}.");
         }
     }
 

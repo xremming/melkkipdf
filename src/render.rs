@@ -720,7 +720,7 @@ pub fn spawn_thumbnails(path: String, doc: i32, window: Weak<MainWindow>) -> Sen
         let document = match Document::open(&path) {
             Ok(document) => document,
             Err(err) => {
-                eprintln!("Failed to open {name} for thumbnails: {err}.");
+                log!("Failed to open {name} for thumbnails: {err}.");
                 return;
             }
         };
@@ -738,9 +738,7 @@ pub fn spawn_thumbnails(path: String, doc: i32, window: Weak<MainWindow>) -> Sen
                     }
                     Err(err) => {
                         let number = page + 1;
-                        eprintln!(
-                            "Failed to render the thumbnail of page {number} of {name}: {err}."
-                        );
+                        log!("Failed to render the thumbnail of page {number} of {name}: {err}.");
                         let _ = window.upgrade_in_event_loop(move |window| {
                             window.invoke_thumbnail_failed(doc, page);
                         });
@@ -760,7 +758,7 @@ pub fn spawn_thumbnails(path: String, doc: i32, window: Weak<MainWindow>) -> Sen
                         }
                         Err(err) => {
                             let number = page + 1;
-                            eprintln!(
+                            log!(
                                 "Failed to render a preview of image {} of page {number} of {name}: {err}.",
                                 ordinal + 1
                             );

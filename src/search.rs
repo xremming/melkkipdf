@@ -458,7 +458,7 @@ pub fn spawn_indexer(
         let document = match Document::open(&path) {
             Ok(document) => document,
             Err(err) => {
-                eprintln!("Failed to open {path} for searching: {err}.");
+                log!("Failed to open {path} for searching: {err}.");
                 return;
             }
         };
@@ -471,7 +471,7 @@ pub fn spawn_indexer(
                 return;
             }
             batch.push(read_page(&document, index).unwrap_or_else(|err| {
-                eprintln!("Failed to read the text of page {} of {path}: {err}.", index + 1);
+                log!("Failed to read the text of page {} of {path}: {err}.", index + 1);
                 PageText::default()
             }));
             if last_sent.elapsed() >= INDEX_BATCH || index + 1 == count {

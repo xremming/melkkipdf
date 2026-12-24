@@ -57,7 +57,7 @@ impl Listener {
                 let paths = match stream.and_then(read_request) {
                     Ok(paths) => paths,
                     Err(err) => {
-                        eprintln!("Failed to take the documents another instance sent: {err}.");
+                        log!("Failed to take the documents another instance sent: {err}.");
                         continue;
                     }
                 };
@@ -88,7 +88,7 @@ fn claim_in(directory: &Path, paths: &[String], may_forward: bool) -> Claim {
     match try_claim(directory, paths, may_forward) {
         Ok(claim) => claim,
         Err(err) => {
-            eprintln!("Failed to reach another instance, so opening a window of its own: {err}.");
+            log!("Failed to reach another instance, so opening a window of its own: {err}.");
             Claim::Alone
         }
     }
