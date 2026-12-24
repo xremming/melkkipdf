@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Scratch, write_text_pdf};
+use common::{Scratch, write_drawn_pdf, write_linked_pdf, write_text_pdf};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use melkkipdf::SearchMode;
 use melkkipdf::testing::{EmbeddingModel, Harness, Tabs};
@@ -498,6 +498,64 @@ fn a_real_document_is_indexed_in_the_background_and_searched() {
     let highlight = row.left.highlights.row_data(0).expect("no outline");
     assert!((70.0..90.0).contains(&highlight.y), "the outline is at {}", highlight.y);
     assert!(highlight.x > 72.0 && highlight.width > 0.0);
+}
+
+#[test]
+fn text_in_annotations_is_found_where_it_is_drawn() {
+    // What a reader typed onto the page is not part of its own contents.
+    let note = "<< /Type /Annot /Subtype /FreeText /Rect [100 600 300 620] /F 4 \
+                /DA (/Helv 12 Tf 0 g) /Contents (Virtanen) >>";
+    let directory = Scratch::new("search-annotations");
+    let path = directory.join("form.pdf");
+    write_linked_pdf(&path, &[&["Name"]], &[vec![note.into()]]);
+    let t = Tabs::new();
+    t.open_file(&path);
+    t.finish_indexing();
+    t.window.invoke_search_edited("virtanen".into());
+    assert_eq!(t.window.get_search_status(), "1 match.");
+    let row = t.window.get_rows().row_data(0).unwrap();
+    let highlight = row.left.highlights.row_data(0).expect("no outline");
+    assert!((100.0..110.0).contains(&highlight.x), "the outline is at {}", highlight.x);
+    assert!((165.0..192.0).contains(&highlight.y), "the outline is at {}", highlight.y);
+}
+
+#[test]
+fn text_in_form_fields_is_found() {
+    let appearance = "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name) /V (Virtanen) \
+                      /DA (/F1 12 Tf 0 g) /Rect [100 600 300 620] /F 4 >>";
+    let directory = Scratch::new("search-fields");
+    let path = directory.join("form.pdf");
+    write_linked_pdf(&path, &[&["Name"]], &[vec![appearance.into()]]);
+    let t = Tabs::new();
+    t.open_file(&path);
+    t.finish_indexing();
+    t.window.invoke_search_edited("virtanen".into());
+    assert_eq!(t.window.get_search_status(), "1 match.");
+}
+
+#[test]
+fn an_invisible_text_layer_of_blank_glyphs_is_found() {
+    // The text layer of a scan, in a font that draws nothing at all.
+    let names: Vec<String> = ('A'..='Z').map(|letter| format!("/{letter}")).collect();
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 0 0] /FontMatrix [0.001 0 0 0.001 0 0] \
+         /CharProcs << >> /Encoding << /Type /Encoding /Differences [32 /space 65 {}] >> \
+         /FirstChar 32 /LastChar 90 /Widths [{}] >>",
+        names.join(" "),
+        "600 ".repeat(59)
+    );
+    let layer = "BT /F1 12 Tf 3 Tr 72 708 Td (THE ORIENT) Tj ET \
+                 BT /F1 12 Tf 3 Tr 72 688 Td (EXPRESS) Tj ET";
+    let directory = Scratch::new("search-blank");
+    let path = directory.join("scan.pdf");
+    write_drawn_pdf(&path, &[layer], &[], &font);
+    let t = Tabs::new();
+    t.open_file(&path);
+    t.finish_indexing();
+    t.window.invoke_search_edited("orient express".into());
+    assert_eq!(t.window.get_search_status(), "1 match.");
+    t.viewer(0).select_all();
+    assert_eq!(t.viewer(0).selected_text().as_deref(), Some("THE ORIENT\nEXPRESS"));
 }
 
 #[test]

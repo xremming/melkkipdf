@@ -23,7 +23,7 @@ use icu_properties::{
     CodePointMapData, CodePointMapDataBorrowed, CodePointSetData, CodePointSetDataBorrowed,
 };
 use mupdf::text_page::TextBlockType;
-use mupdf::{Document, Quad, TextPageFlags};
+use mupdf::{Device, DisplayList, Document, Matrix, Quad, TextPageFlags};
 use slint::Weak;
 
 use crate::MainWindow;
@@ -567,7 +567,14 @@ fn line_direction(characters: &[(char, Quad)]) -> (f32, f32) {
 fn read_page(document: &Document, index: i32) -> Result<PageText, mupdf::Error> {
     let page = document.load_page(index)?;
     let bounds = page.bounds()?;
-    let text_page = page.to_text_page(TextPageFlags::empty())?;
+    // The page's own text leaves out what annotations and form fields show,
+    // which is on the page as much as the rest. A display list has them too,
+    // but it drops invisible text whose glyphs are blank, as the text layer
+    // of a scan can be, so an empty one only gives the page to read into. One
+    // device reads it all, since each one, as it is dropped, turns round the
+    // right-to-left text of the whole page that was drawn as it is seen.
+    let text_page = DisplayList::new(bounds)?.to_text_page(TextPageFlags::empty())?;
+    page.run(&Device::from_text_page(&text_page, TextPageFlags::empty())?, &Matrix::IDENTITY)?;
     let mut builder = PageTextBuilder::default();
     for block in text_page.blocks() {
         if block.r#type() != TextBlockType::Text {

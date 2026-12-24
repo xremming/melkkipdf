@@ -472,11 +472,9 @@ fn text_running_up_the_page_is_found_and_selected_by_the_word() {
     assert_eq!(select((295.0, 388.0), (400.0, 388.0)).as_deref(), Some("upright"));
 }
 
-#[test]
-fn hebrew_is_selected_from_its_first_letter_to_its_last() {
-    // Helvetica letters that stand for "שלום עולם", so that the document
-    // needs no font of its own, each drawn left of the one before as Hebrew
-    // is, 10pt wide, with a gap of 4pt between the words.
+/// Opens a page drawn by `contents` with a font whose letters A to E stand for
+/// "שלוםע", each 10pt wide, so that the document needs no font of its own.
+fn open_hebrew(name: &str, contents: &str) -> Tabs {
     let letters = [('A', "05E9"), ('B', "05DC"), ('C', "05D5"), ('D', "05DD"), ('E', "05E2")];
     let mapped: String =
         letters.iter().map(|(code, to)| format!("<{:02X}> <{to}>\n", *code as u32)).collect();
@@ -487,13 +485,7 @@ fn hebrew_is_selected_from_its_first_letter_to_its_last() {
          {} beginbfchar\n{mapped}endbfchar endcmap end end",
         letters.len()
     );
-    let mut contents = String::from("BT /F1 12 Tf");
-    for (index, letter) in "ABCDECBD".chars().enumerate() {
-        let x = 200 - index * 10 - if index >= 4 { 4 } else { 0 };
-        contents.push_str(&format!(" 1 0 0 1 {x} 700 Tm ({letter}) Tj"));
-    }
-    contents.push_str(" ET");
-    let directory = Scratch::new("selection-hebrew");
+    let directory = Scratch::new(name);
     let path = directory.join("hebrew.pdf");
     // The second page only carries the mapping, as its content stream.
     let font = format!(
@@ -501,10 +493,24 @@ fn hebrew_is_selected_from_its_first_letter_to_its_last() {
          /Widths [833 833 833 833 833] /ToUnicode {} 0 R >>",
         page_object(1) + 1
     );
-    write_drawn_pdf(&path, &[&contents, &cmap], &[], &font);
+    write_drawn_pdf(&path, &[contents, &cmap], &[], &font);
     let t = Tabs::new();
     t.open_file(&path);
     t.finish_indexing();
+    t
+}
+
+#[test]
+fn hebrew_is_selected_from_its_first_letter_to_its_last() {
+    // "שלום עולם", each letter drawn left of the one before as Hebrew is, with
+    // a gap of 4pt between the words.
+    let mut contents = String::from("BT /F1 12 Tf");
+    for (index, letter) in "ABCDECBD".chars().enumerate() {
+        let x = 200 - index * 10 - if index >= 4 { 4 } else { 0 };
+        contents.push_str(&format!(" 1 0 0 1 {x} 700 Tm ({letter}) Tj"));
+    }
+    contents.push_str(" ET");
+    let t = open_hebrew("selection-hebrew", &contents);
     let viewer = t.viewer(0);
     let select = |from: f32, to: f32| {
         viewer.select_from(0, from, 88.0);
@@ -518,4 +524,17 @@ fn hebrew_is_selected_from_its_first_letter_to_its_last() {
     // From past the right edge of the line to past the left one.
     assert_eq!(select(300.0, 50.0).as_deref(), Some("שלום עולם"));
     assert_eq!(select(164.0, 127.0).as_deref(), Some("עולם"));
+}
+
+#[test]
+fn hebrew_drawn_from_left_to_right_is_read_from_right_to_left() {
+    // Many programs draw a line of it as it is seen, last letter first.
+    let contents = "BT /F1 12 Tf 126 700 Td (DBCE) Tj 44 0 Td (DCBA) Tj ET";
+    let t = open_hebrew("selection-hebrew-seen", contents);
+    t.viewer(0).select_from(0, 300.0, 88.0);
+    t.viewer(0).select_to(0, 50.0, 88.0);
+    t.viewer(0).select_done();
+    assert_eq!(t.viewer(0).selected_text().as_deref(), Some("שלום עולם"));
+    t.window.invoke_search_edited("עולם".into());
+    assert_eq!(t.window.get_search_status(), "1 match.");
 }
