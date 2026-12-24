@@ -334,3 +334,30 @@ fn marked_content_that_is_not_text_does_not_hide_the_images() {
     let pages: Vec<i32> = t.image_rows().iter().map(|row| row.0).collect();
     assert_eq!(pages, [0, 1, 2, 3, 4]);
 }
+
+#[test]
+fn the_images_tab_forgets_a_document_no_longer_shown() {
+    let directory = Scratch::new("forgets");
+    let a = directory.join("a.pdf");
+    write_image_pdf(&a, &[&[Embedded::at(50.0, 50.0, 8.0, 8.0, (16, 16))]]);
+
+    // Another document loading in its place has no images to tell of yet.
+    let t = Tabs::new();
+    t.open_file(&a);
+    t.finish_cataloguing();
+    assert!(t.window.get_images_ready());
+    assert_eq!(t.window.get_small_images_hidden(), 1);
+    let b = directory.join("b.pdf");
+    write_image_pdf(&b, &[&[]]);
+    t.start_opening(&b);
+    assert!(!t.window.get_images_ready());
+    assert_eq!(t.window.get_image_status(), "");
+    assert_eq!(t.window.get_small_images_hidden(), 0);
+
+    // Nor does an empty window, though the last document was still being read.
+    let t = Tabs::new();
+    t.open("c.pdf", 3);
+    assert_eq!(t.window.get_image_status(), "Finding images, 0 of 3 pages.");
+    t.window.invoke_close_tab(0);
+    assert_eq!(t.window.get_image_status(), "");
+}

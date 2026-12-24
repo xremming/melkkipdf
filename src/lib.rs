@@ -935,7 +935,8 @@ impl App {
         Self::clear_document(&window, "Open a PDF to get started.");
     }
 
-    /// Shows no pages, only `status` in their place, and nothing to search.
+    /// Shows no pages, only `status` in their place, and nothing to search
+    /// or list.
     fn clear_document(window: &MainWindow, status: &str) {
         window.set_rows(ModelRc::default());
         window.set_thumb_rows(ModelRc::default());
@@ -949,6 +950,10 @@ impl App {
         window.set_search_mode(SearchMode::default().index());
         window.set_search_status(SharedString::new());
         window.set_search_current(-1);
+        window.set_images_ready(false);
+        window.set_image_status(SharedString::new());
+        window.set_small_images_hidden(0);
+        window.set_image_current(-1);
     }
 
     /// Highlights the window while files are dragged over it, and opens each
