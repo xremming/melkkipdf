@@ -459,6 +459,9 @@ pub fn spawn(
             let key = cache_key(&request);
 
             if failed.contains(&key) {
+                // The viewer forgets a failure when the zoom changes, so it is
+                // told again, but the reader has read the notice already.
+                push_failure(&window, doc, request.page);
                 continue;
             }
             if let Some(buffer) = cache.get(&key) {
@@ -482,11 +485,8 @@ pub fn spawn(
                 }
                 Err(err) => {
                     failed.insert(key);
-                    let (doc, page) = (doc, request.page);
-                    let _ = window.upgrade_in_event_loop(move |window| {
-                        window.invoke_page_failed(doc, page);
-                    });
-                    let number = page + 1;
+                    push_failure(&window, doc, request.page);
+                    let number = request.page + 1;
                     push_notice(
                         &window,
                         format!("Failed to render page {number} of {name}: {err}."),
@@ -524,6 +524,11 @@ fn push_page(window: &Weak<MainWindow>, doc: i32, request: &RenderRequest, buffe
     let _ = window.upgrade_in_event_loop(move |window| {
         window.invoke_page_rendered(doc, page, scale, Image::from_rgb8(buffer));
     });
+}
+
+/// Tells the UI thread that a page failed to render.
+fn push_failure(window: &Weak<MainWindow>, doc: i32, page: i32) {
+    let _ = window.upgrade_in_event_loop(move |window| window.invoke_page_failed(doc, page));
 }
 
 /// A cookie published in the slot for the length of one render. Dropping it
@@ -901,10 +906,13 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::VecDeque;
+    use std::rc::Rc;
 
     use mupdf::pdf::PdfDocument;
     use mupdf::{Cookie, Size};
+    use slint::ComponentHandle;
 
     use super::{
         AbortSlot, LruCache, MAX_RENDER_PX, Registration, RenderControl, RenderRequest,
@@ -973,6 +981,60 @@ mod tests {
         let control = rendering(&mut cookie, 4, 2.0);
         control.advance(2, &[(4, 2.5)]);
         assert!(aborted(&control));
+    }
+
+    /// The viewer forgets its failures when the zoom changes, so coming back
+    /// to a zoom at which a page has failed has to tell it again.
+    ///
+    /// The worker needs an event loop to report back, and the backend with one
+    /// goes on a thread of its own, where no other test has set another up.
+    #[test]
+    fn a_page_that_failed_is_reported_each_time_it_is_asked_for() {
+        let path =
+            std::env::temp_dir().join(format!("melkkipdf-failed-page-{}.pdf", std::process::id()));
+        let mut document = PdfDocument::new();
+        document.new_page(Size::A4).unwrap();
+        document.save(path.to_str().unwrap()).unwrap();
+
+        let file = path.clone();
+        let test = move || {
+            i_slint_backend_testing::init_integration_test_with_system_time();
+            let window = crate::MainWindow::new().unwrap();
+            let (loaded, _loads) = std::sync::mpsc::channel();
+            let (screenshots, _shots) = std::sync::mpsc::channel();
+            let (sender, _control) = super::spawn(file, 0, window.as_weak(), loaded, screenshots);
+            // The document has no second page, so rendering it fails. The first
+            // is asked for behind it, and its arrival ends the test.
+            let ask = move |generation: u64| {
+                for (page, prefetch) in [(1, false), (0, true)] {
+                    let request = RenderRequest { page, scale: 1.0, generation, prefetch };
+                    sender.send(WorkerMessage::Render(request)).unwrap();
+                }
+            };
+            ask(1);
+            let failures = Rc::new(Cell::new(0));
+            window.on_page_failed({
+                let failures = failures.clone();
+                move |_, page| {
+                    assert_eq!(page, 1);
+                    failures.set(failures.get() + 1);
+                }
+            });
+            let mut generation = 1;
+            window.on_page_rendered(move |_, _, _, _| {
+                if generation == 3 {
+                    slint::quit_event_loop().unwrap();
+                } else {
+                    generation += 1;
+                    ask(generation);
+                }
+            });
+            slint::run_event_loop_until_quit().unwrap();
+            failures.get()
+        };
+        let failures = std::thread::spawn(test).join();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(failures.unwrap(), 3);
     }
 
     #[test]
