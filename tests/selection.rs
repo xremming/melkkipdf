@@ -9,7 +9,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{HELVETICA, Scratch, pointer, write_drawn_pdf, write_text_pdf};
+use common::{HELVETICA, Scratch, page_object, pointer, write_drawn_pdf, write_text_pdf};
 use i_slint_backend_testing::mock_elapsed_time;
 use melkkipdf::testing::{Harness, Tabs, selection_areas};
 use slint::platform::{Key, WindowEvent};
@@ -470,4 +470,52 @@ fn text_running_up_the_page_is_found_and_selected_by_the_word() {
     assert_eq!(select((196.0, 458.0), (196.0, 350.0)).as_deref(), Some("beta gamma"));
     // Upright text beside it is as easy to reach as ever.
     assert_eq!(select((295.0, 388.0), (400.0, 388.0)).as_deref(), Some("upright"));
+}
+
+#[test]
+fn hebrew_is_selected_from_its_first_letter_to_its_last() {
+    // Helvetica letters that stand for "שלום עולם", so that the document
+    // needs no font of its own, each drawn left of the one before as Hebrew
+    // is, 10pt wide, with a gap of 4pt between the words.
+    let letters = [('A', "05E9"), ('B', "05DC"), ('C', "05D5"), ('D', "05DD"), ('E', "05E2")];
+    let mapped: String =
+        letters.iter().map(|(code, to)| format!("<{:02X}> <{to}>\n", *code as u32)).collect();
+    let cmap = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         /CMapName /Hebrew def /CMapType 2 def \
+         1 begincodespacerange <00> <FF> endcodespacerange \
+         {} beginbfchar\n{mapped}endbfchar endcmap end end",
+        letters.len()
+    );
+    let mut contents = String::from("BT /F1 12 Tf");
+    for (index, letter) in "ABCDECBD".chars().enumerate() {
+        let x = 200 - index * 10 - if index >= 4 { 4 } else { 0 };
+        contents.push_str(&format!(" 1 0 0 1 {x} 700 Tm ({letter}) Tj"));
+    }
+    contents.push_str(" ET");
+    let directory = Scratch::new("selection-hebrew");
+    let path = directory.join("hebrew.pdf");
+    // The second page only carries the mapping, as its content stream.
+    let font = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 69 \
+         /Widths [833 833 833 833 833] /ToUnicode {} 0 R >>",
+        page_object(1) + 1
+    );
+    write_drawn_pdf(&path, &[&contents, &cmap], &[], &font);
+    let t = Tabs::new();
+    t.open_file(&path);
+    t.finish_indexing();
+    let viewer = t.viewer(0);
+    let select = |from: f32, to: f32| {
+        viewer.select_from(0, from, 88.0);
+        viewer.select_to(0, to, 88.0);
+        viewer.select_done();
+        viewer.selected_text()
+    };
+    // From the right half of the second word's first letter to the left half
+    // of it, which takes in that letter alone.
+    assert_eq!(select(164.0, 157.0).as_deref(), Some("ע"));
+    // From past the right edge of the line to past the left one.
+    assert_eq!(select(300.0, 50.0).as_deref(), Some("שלום עולם"));
+    assert_eq!(select(164.0, 127.0).as_deref(), Some("עולם"));
 }

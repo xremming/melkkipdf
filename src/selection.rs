@@ -6,7 +6,12 @@
 //! untouched, and its outline on the page comes from [`PageText::areas`] like
 //! a search hit's.
 
+use icu_properties::props::BidiClass;
+use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
+
 use crate::search::{BETWEEN_LINES, Line, PageText, SOFT_HYPHEN};
+
+const BIDI: CodePointMapDataBorrowed<'static, BidiClass> = CodePointMapData::<BidiClass>::new();
 
 /// A place in the document's text: a page and a byte offset into that page's
 /// text. Ordered by page, then by offset, so two of them sort into document
@@ -62,6 +67,27 @@ impl PageText {
         end
     }
 
+    /// Whether the text goes on to the left of glyph `glyph`, one of `line`,
+    /// as in Hebrew and Arabic. Where the glyphs either side of it are says
+    /// so, whatever order the document put them in, except where the text
+    /// turns round, as it does at a number or a name in Latin letters: there
+    /// the character itself decides.
+    fn runs_backwards(&self, glyph: usize, line: &std::ops::Range<usize>) -> bool {
+        let middle = |glyph: usize| self.glyphs[glyph].start + self.glyphs[glyph].end;
+        let from_last = (glyph > line.start).then(|| middle(glyph) < middle(glyph - 1));
+        let to_next = (glyph + 1 < line.end).then(|| middle(glyph + 1) < middle(glyph));
+        match (from_last, to_next) {
+            (Some(last), Some(next)) if last == next => last,
+            (Some(backwards), None) | (None, Some(backwards)) => backwards,
+            _ => {
+                let character = self.text[self.byte_of_glyph[glyph] as usize..].chars().next();
+                character.is_some_and(|character| {
+                    matches!(BIDI.get(character), BidiClass::RightToLeft | BidiClass::ArabicLetter)
+                })
+            }
+        }
+    }
+
     /// The place in the text nearest to the point `x`, `y` points from the
     /// page's top-left corner, or `None` on a page without text. The nearest
     /// line is found first, by how far the point is above or below it and
@@ -71,6 +97,7 @@ impl PageText {
     /// note beside upright text, the nearest wins. On that line the point
     /// falls before or after the nearest glyph, whichever half of it the
     /// point is on, and a point past the line's end is the end of the line.
+    /// Before is on the right where the text runs from right to left.
     pub fn position_at(&self, x: f32, y: f32) -> Option<usize> {
         struct Nearest<'a> {
             line: &'a Line,
@@ -116,7 +143,8 @@ impl PageText {
             .min_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)))
             .expect("a line with glyphs has a nearest one");
         let g = &self.glyphs[glyph];
-        let byte = if at < (g.start + g.end) / 2.0 {
+        let on_near_half = at < (g.start + g.end) / 2.0;
+        let byte = if on_near_half != self.runs_backwards(glyph, &glyphs) {
             self.byte_of_glyph[glyph] as usize
         } else {
             self.glyph_end(glyph)
@@ -248,6 +276,59 @@ mod tests {
         // Level with both, the nearer column wins.
         assert_eq!(page.position_at(10.0, 5.0), Some(1));
         assert_eq!(page.position_at(90.0, 5.0), Some(2));
+    }
+
+    /// A page with one line of `glyphs`, each 5pt wide from the given column.
+    fn placed(glyphs: &[(char, usize)]) -> PageText {
+        let mut builder = PageTextBuilder::default();
+        builder.start_line(0.0, 10.0);
+        for &(character, column) in glyphs {
+            builder.push(character, column as f32 * 5.0, column as f32 * 5.0 + 5.0);
+        }
+        builder.finish()
+    }
+
+    /// Where a point on the left half of each column of `page`'s only line
+    /// goes, and one on its right half.
+    fn halves(page: &PageText, columns: usize) -> Vec<(usize, usize)> {
+        (0..columns)
+            .map(|column| {
+                let x = column as f32 * 5.0;
+                let at = |x: f32| page.position_at(x, 5.0).expect("the page has text");
+                (at(x + 1.0), at(x + 4.0))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_from_right_to_left_begins_on_the_right() {
+        let page = placed(&[('ש', 3), ('ל', 2), ('ו', 1), ('ם', 0)]);
+        assert_eq!(page.position_at(50.0, 5.0), Some(0));
+        assert_eq!(page.position_at(-50.0, 5.0), Some(8));
+        assert_eq!(halves(&page, 4), [(8, 6), (6, 4), (4, 2), (2, 0)]);
+        // A single letter has only itself to go by.
+        assert_eq!(halves(&placed(&[('ש', 0)]), 1), [(2, 0)]);
+        assert_eq!(halves(&placed(&[('a', 0)]), 1), [(0, 1)]);
+    }
+
+    #[test]
+    fn a_number_in_text_from_right_to_left_runs_the_other_way() {
+        // "אב 12 גד" as it is drawn: the first word at the right, the number
+        // in the middle and the last word at the left.
+        let page = placed(&[
+            ('א', 7),
+            ('ב', 6),
+            (' ', 5),
+            ('1', 3),
+            ('2', 4),
+            (' ', 2),
+            ('ג', 1),
+            ('ד', 0),
+        ]);
+        assert_eq!(
+            halves(&page, 8),
+            [(12, 10), (10, 8), (8, 7), (5, 6), (6, 7), (5, 4), (4, 2), (2, 0)]
+        );
     }
 
     #[test]

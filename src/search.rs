@@ -583,8 +583,8 @@ fn read_page(document: &Document, index: i32) -> Result<PageText, mupdf::Error> 
                 top: f32::INFINITY,
                 bottom: f32::NEG_INFINITY,
             };
-            let mut edges = Vec::with_capacity(characters.len());
-            for (_, quad) in &characters {
+            let mut edges: Vec<(f32, f32)> = Vec::with_capacity(characters.len());
+            for (character, quad) in &characters {
                 let (mut start, mut end) = (f32::INFINITY, f32::NEG_INFINITY);
                 for corner in [&quad.ul, &quad.ur, &quad.ll, &quad.lr] {
                     let (along, across) = line.place(corner.x - bounds.x0, corner.y - bounds.y0);
@@ -592,6 +592,19 @@ fn read_page(document: &Document, index: i32) -> Result<PageText, mupdf::Error> 
                     end = end.max(along);
                     line.top = line.top.min(across);
                     line.bottom = line.bottom.max(across);
+                }
+                // MuPDF adds a space where the gap between two words calls for
+                // one, and between words from right to left that space goes
+                // backwards, over the words as well as the gap. It is taken
+                // to be at the end of the first of them instead, so that
+                // points on the second are not on the space.
+                let forwards = line.direction.0 * (quad.ur.x - quad.ul.x)
+                    + line.direction.1 * (quad.ur.y - quad.ul.y);
+                if character.is_whitespace()
+                    && forwards < 0.0
+                    && let Some(&(last, _)) = edges.last()
+                {
+                    (start, end) = (last, last);
                 }
                 edges.push((start, end));
             }
