@@ -1,10 +1,11 @@
 //! Keyboard / wheel navigation behavior. Run with `cargo test --features testing`.
 #![cfg(feature = "testing")]
 
+use i_slint_backend_testing::ElementHandle;
 use melkkipdf::Spread;
 use melkkipdf::testing::{Harness, Tabs};
 use slint::ComponentHandle;
-use slint::platform::{Key, WindowEvent};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 
 /// A harness with a known viewport, so fit and scroll math are defined.
 fn setup(count: usize) -> Harness {
@@ -245,6 +246,91 @@ fn a_colon_types_a_page_number_into_the_page_field() {
     press(&t, "c");
     assert!(t.window.get_continuous());
     assert_eq!(t.window.get_current_page(), 12);
+}
+
+/// What the page field in the toolbar says, once the window has had a frame
+/// to react to what changed.
+fn page_field(t: &Tabs) -> String {
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    let field = ElementHandle::find_by_element_id(&t.window, "PageField::input")
+        .next()
+        .expect("no page field");
+    field.accessible_value().expect("the page field has no text").into()
+}
+
+#[test]
+fn a_page_number_half_typed_outlasts_a_look_at_another_window() {
+    let t = Tabs::new();
+    t.open("a.pdf", 200);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+    let activate = |active| {
+        t.window.window().dispatch_event(WindowEvent::WindowActiveChanged(active));
+    };
+    activate(true);
+    t.viewer(0).go_to_page("5");
+    for key in [":", "1", "2"] {
+        press(&t, key);
+    }
+    activate(false);
+    assert_eq!(page_field(&t), "12", "the number went with the focus");
+    activate(true);
+    assert_eq!(page_field(&t), "12", "the number did not come back");
+    press(&t, "0");
+    press(&t, Key::Return);
+    assert_eq!(t.window.get_current_page(), 120);
+
+    // The cursor going to the search field gives a number up, as Esc does.
+    for key in [":", "7"] {
+        press(&t, key);
+    }
+    let window = t.window.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    press(&t, "f");
+    window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    assert_eq!(page_field(&t), "120");
+}
+
+#[test]
+fn the_page_field_follows_the_page_after_a_number_was_typed_into_it() {
+    let t = Tabs::new();
+    t.open("a.pdf", 20);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+    assert_eq!(page_field(&t), "1");
+
+    for key in [":", "1", "2"] {
+        press(&t, key);
+    }
+    assert_eq!(page_field(&t), "12");
+    press(&t, Key::Return);
+    assert_eq!(page_field(&t), "12");
+    t.viewer(0).go_to_page("5");
+    assert_eq!(page_field(&t), "5", "the field stopped following the page");
+
+    // The page it leads to does not change, so the field has to go back to
+    // the page by itself.
+    for key in [":", "9", "9", "9"] {
+        press(&t, key);
+    }
+    press(&t, Key::Return);
+    assert_eq!(page_field(&t), t.window.get_current_page().to_string());
+
+    // A number given up with Esc, or with a click on the document, goes too.
+    t.viewer(0).go_to_page("5");
+    for key in [":", "7"] {
+        press(&t, key);
+    }
+    press(&t, Key::Escape);
+    assert_eq!(page_field(&t), "5", "Esc left the number typed in the field");
+    for key in [":", "7"] {
+        press(&t, key);
+    }
+    let position = slint::LogicalPosition::new(600.0, 500.0);
+    let button = PointerEventButton::Left;
+    t.window.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+    t.window.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(page_field(&t), "5", "a click left the number typed in the field");
 }
 
 #[test]

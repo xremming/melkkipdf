@@ -615,6 +615,16 @@ component PageField inherits Rectangle {
         input.select-all();
     }
 
+    // Typing into the field does away with the binding of its text, so the
+    // number is put back by hand: when the page changes, and by the window
+    // when the cursor has left for another part of it, so a number given up
+    // or out of range does not stay behind. The field cannot tell that from
+    // the window losing the focus, after which the reader types on.
+    public function show-page() {
+        input.text = "\{root.page}";
+    }
+    changed page => { root.show-page(); }
+
     width: 48px;
     height: 26px;
     border-width: 1px;
@@ -625,8 +635,6 @@ component PageField inherits Rectangle {
     input := TextInput {
         width: 100%;
         height: 100%;
-        // One-way binding: user edits persist until `page` changes externally
-        // (scroll/nav), which then refreshes the field.
         text: "\{root.page}";
         color: #eeeeee;
         font-size: 14px;
@@ -1254,6 +1262,15 @@ export component MainWindow inherits Window {
     out property <bool> text-input-active: TextInputInterface.text-input-focused;
     callback text-input-changed();
     changed text-input-active => { root.text-input-changed(); }
+
+    // Whether the cursor or the keys are in the window but not in the page
+    // field.
+    property <bool> page-field-left: key-handler.has-focus || search-input.has-focus;
+    changed page-field-left => {
+        if (self.page-field-left) {
+            page-field.show-page();
+        }
+    }
 
     key-handler := FocusScope {
         key-pressed(event) => {
