@@ -176,7 +176,8 @@ const OUTLIER_FACTOR: f32 = 1.25;
 /// with the latest query. Unlike waiting for typing to stop, a longer query
 /// already shows hits for its first letters.
 const SEARCH_INTERVAL: Duration = Duration::from_millis(100);
-/// The most hits a search lists and outlines. Every hit is still counted.
+/// The most hits a search lists and outlines, around where the reader is.
+/// Every hit is still counted.
 const MAX_HITS: usize = 2000;
 /// The most pages a search by meaning lists. Every page gets a score, but
 /// past the first few the scores say little, and the list is for reading
@@ -809,11 +810,20 @@ struct SearchState {
     hits: Vec<Hit>,
     /// How many hits there are in all, including those past [`MAX_HITS`].
     total: usize,
+    /// How many of them come before the first in `hits`.
+    skipped: usize,
     /// The index in `hits` of the hit the reader is on.
     current: Option<usize>,
+    /// The page being read when the query was begun, which every edit of it
+    /// searches from. `None` once the reader has moved on by themselves, and
+    /// the next edit searches from where they then are.
+    from: Option<usize>,
     /// Whether the query changed since the view last moved to one of its
     /// hits, so the next search that finds any moves to the first.
     jump: bool,
+    /// The hit the view has moved to since then, when a better one may still
+    /// turn up.
+    jumped_to: Option<Hit>,
 }
 
 /// Everything the viewer knows about its document and how it is shown. Kept
@@ -1435,6 +1445,7 @@ impl Viewer {
     /// offsets it reports from now on are theirs, not the list landing off an
     /// offset the viewer set.
     pub fn user_scrolled(&self) {
+        self.moved_on();
         self.inner.borrow_mut().settling = None;
     }
 
@@ -1518,6 +1529,7 @@ impl Viewer {
             inner.reading_page = page;
             inner.page_loc[page].0
         };
+        self.moved_on();
         self.scroll_to_row(row);
     }
 
@@ -1642,6 +1654,7 @@ impl Viewer {
     /// Arrow up/down (dir -1/+1). Continuous mode always scrolls; paged mode
     /// scrolls within a tall page and moves to the next page at the edge.
     pub fn nav_line(&self, dir: i32) {
+        self.moved_on();
         if self.inner.borrow().continuous {
             self.scroll_by(dir as f32 * SCROLL_STEP);
         } else {
@@ -1652,12 +1665,14 @@ impl Viewer {
 
     /// Page up/down (dir -1/+1): always to the start of the previous/next page.
     pub fn nav_page(&self, dir: i32) {
+        self.moved_on();
         self.page_jump(dir);
     }
 
     /// Home: start of the first page.
     pub fn nav_home(&self) {
         self.inner.borrow_mut().reading_page = 0;
+        self.moved_on();
         self.scroll_to_row(0);
     }
 
@@ -1667,6 +1682,7 @@ impl Viewer {
             let mut inner = self.inner.borrow_mut();
             inner.reading_page = inner.pages_pt.len().saturating_sub(1);
         }
+        self.moved_on();
         self.jump(usize::MAX, true);
     }
 
@@ -1676,6 +1692,7 @@ impl Viewer {
     /// [`FLIP_OVERSCROLL`] (see [`WHEEL_PAUSE`]). Shift makes a vertical wheel
     /// scroll horizontally.
     pub fn paged_scroll(&self, delta_x: f32, delta_y: f32, shift: bool) {
+        self.moved_on();
         // A downward/rightward wheel carries a negative delta; scrolling in that
         // direction increases the offset.
         let (horizontal, vertical) = if shift { (-delta_y, 0.0) } else { (-delta_x, -delta_y) };
@@ -2421,8 +2438,8 @@ impl Viewer {
                 return;
             }
             search.mode = mode;
-            search.jump = true;
         }
+        self.seek_hit();
         if let Some(window) = self.window() {
             window.set_search_mode(mode.index());
         }
@@ -2507,32 +2524,66 @@ impl Viewer {
         {
             let mut search = self.search.borrow_mut();
             search.query = query.to_string();
-            search.jump = true;
         }
+        self.seek_hit();
         self.request_search();
+    }
+
+    /// Has the next search that finds any hit take the view to the first from
+    /// the page the query was begun on, which is the page now being read
+    /// unless the search has moved the view since.
+    fn seek_hit(&self) {
+        let reading = self.reading_page();
+        let mut search = self.search.borrow_mut();
+        search.from =
+            if search.query.trim().is_empty() { None } else { search.from.or(Some(reading)) };
+        search.jump = true;
+        search.jumped_to = None;
+    }
+
+    /// The reader went somewhere by themselves, so a search no longer takes
+    /// the view to a hit it has yet to find, and the next edit of the query
+    /// searches from where they are.
+    fn moved_on(&self) {
+        let mut search = self.search.borrow_mut();
+        search.from = None;
+        search.jump = false;
     }
 
     /// Moves to the next (`dir` +1) or previous (-1) hit, round from the last
     /// to the first. Without a current hit, starts from the page being read.
+    /// While pages are still being indexed the next hit may be on one of
+    /// them, so stepping past the last hit waits for it instead.
     pub fn search_step(&self, dir: i32) {
         let reading = self.settings().page;
+        let indexed = self.text_indexed();
         let next = {
             let mut search = self.search.borrow_mut();
             let count = search.hits.len();
             if count == 0 {
                 return;
             }
+            let more_to_come = search.mode == SearchMode::Exact && !indexed;
             let next = match search.current {
+                Some(current) if dir > 0 && more_to_come && current + 1 == count => current,
                 Some(current) => (current as i64 + dir as i64).rem_euclid(count as i64) as usize,
                 None if dir < 0 => {
                     search.hits.iter().rposition(|hit| hit.page <= reading).unwrap_or(count - 1)
                 }
-                None => search.hits.iter().position(|hit| hit.page >= reading).unwrap_or(0),
+                None => match search.hits.iter().position(|hit| hit.page >= reading) {
+                    Some(next) => next,
+                    None if more_to_come => {
+                        search.from = search.from.or(Some(reading));
+                        search.jump = true;
+                        return;
+                    }
+                    None => 0,
+                },
             };
             search.current = Some(next);
-            search.jump = false;
             next
         };
+        self.moved_on();
         self.show_current_hit();
         self.go_to_hit(next);
     }
@@ -2545,8 +2596,8 @@ impl Viewer {
                 return;
             }
             search.current = Some(index);
-            search.jump = false;
         }
+        self.moved_on();
         self.show_current_hit();
         self.go_to_hit(index);
     }
@@ -2572,31 +2623,50 @@ impl Viewer {
     /// Searches the indexed text for the query and shows what it found. A hit
     /// the reader was on stays current if it is still found.
     fn run_search(&self) {
-        let reading = self.settings().page;
+        let reading = self.reading_page();
+        let pages = self.inner.borrow().pages_pt.len();
         let jump_to = {
             let mut search = self.search.borrow_mut();
+            let previous = search.current.and_then(|current| search.hits.get(current).copied());
+            let from = match previous {
+                Some(hit) if !search.jump => (hit.page, hit.start),
+                _ => (search.from.unwrap_or(reading), 0),
+            };
             let found = match search.mode {
-                SearchMode::Exact => search::search(&search.index, &search.query, MAX_HITS),
+                SearchMode::Exact => search::search(&search.index, &search.query, MAX_HITS, from),
                 SearchMode::Meaning => self.related_pages(&search),
             };
-            let previous = search.current.and_then(|current| search.hits.get(current).copied());
-            search.current = if search.jump {
-                // Pages by meaning come best first, and the best is the one
-                // to go to wherever the reader is.
-                match search.mode {
-                    SearchMode::Exact => found.hits.iter().position(|hit| hit.page >= reading),
-                    SearchMode::Meaning => None,
+            let (target, settled) = match search.mode {
+                // Going round to a hit before the page has to wait until every
+                // page after it is known to have none.
+                SearchMode::Exact => {
+                    let wraps = search.index.len() >= pages && !found.hits.is_empty();
+                    (found.first.or(wraps.then_some(0)), true)
                 }
-                .or((!found.hits.is_empty()).then_some(0))
-            } else {
-                previous.and_then(|previous| found.hits.iter().position(|hit| *hit == previous))
+                // Pages by meaning come best first, and the best is the one
+                // to go to wherever the reader is. A better one may be among
+                // those not vectorized yet.
+                SearchMode::Meaning => (
+                    (!found.hits.is_empty()).then_some(0),
+                    search.vectors.len() >= pages || search.model_error.is_some(),
+                ),
             };
-            let jump_to = if search.jump { search.current } else { None };
-            if jump_to.is_some() || search.query.trim().is_empty() {
-                search.jump = false;
+            let mut jump_to = None;
+            if search.jump {
+                search.current = target;
+                let hit = target.map(|target| found.hits[target]);
+                if hit.is_some() && hit != search.jumped_to {
+                    search.jumped_to = hit;
+                    jump_to = target;
+                }
+                search.jump = !search.query.trim().is_empty() && !(target.is_some() && settled);
+            } else {
+                search.current = previous
+                    .and_then(|previous| found.hits.iter().position(|hit| *hit == previous));
             }
             search.hits = found.hits;
             search.total = found.total;
+            search.skipped = found.skipped;
             jump_to
         };
 
@@ -2666,7 +2736,7 @@ impl Viewer {
             })
             .collect();
         let total = hits.len();
-        search::Found { hits, total }
+        search::Found { hits, total, ..Default::default() }
     }
 
     /// Outlines every hit on its page, the current one stronger, and tells
@@ -2758,6 +2828,11 @@ impl Viewer {
             match search.total {
                 0 => format!("No matches{so_far}."),
                 1 => format!("1 match{so_far}."),
+                total if search.skipped > 0 => format!(
+                    "{total} matches{so_far}, showing {} from page {}.",
+                    search.hits.len(),
+                    search.hits[0].page + 1
+                ),
                 total if total > search.hits.len() => {
                     format!("{total} matches{so_far}, showing the first {}.", search.hits.len())
                 }
@@ -2864,6 +2939,9 @@ impl Viewer {
     /// there. A second or third press on the same place within
     /// [`MULTI_CLICK`] selects the word or the line.
     pub fn select_from(&self, page: usize, x: f32, y: f32) {
+        // A search still going on may not take the view from under the drag,
+        // nor back from where it scrolls to.
+        self.moved_on();
         if let Some(link) = self.link_at(page, x, y) {
             self.clear_selection();
             self.selection.borrow_mut().pending_link = Some((page, x, y, link));
@@ -3013,6 +3091,8 @@ impl Viewer {
         if self.inner.borrow().pages_pt.get(page).is_none() {
             return;
         }
+        // As for a selection, a search may not take the view from under it.
+        self.moved_on();
         *self.capture.borrow_mut() = Some(Capture::begin(page, x, y));
         self.show_capture();
     }
@@ -3359,18 +3439,22 @@ impl Viewer {
             let areas = search.index[hit.page].areas(hit.start, hit.end);
             (hit.page, areas.first().map_or(0.0, |area| area.y))
         };
-        self.nav_to_point(page, Some(top_pt));
+        self.show_point(page, top_pt);
     }
 
-    /// Scrolls so `page` is in view, with its top at the top of the view,
-    /// or with `top_pt` points down it a third of the way down the view
-    /// where there is room, as a link or a search hit asks, and with the
-    /// page as the one being read.
+    /// Navigates to `page`, or to `top_pt` points down it, as a link asks.
     pub fn nav_to_point(&self, page: usize, top_pt: Option<f32>) {
         let Some(top_pt) = top_pt else {
             self.nav_to_page(page);
             return;
         };
+        self.moved_on();
+        self.show_point(page, top_pt);
+    }
+
+    /// Scrolls so `top_pt` points down `page` is in view, a third of the way
+    /// down it where there is room, with the page as the one being read.
+    fn show_point(&self, page: usize, top_pt: f32) {
         let (row, continuous) = {
             let mut inner = self.inner.borrow_mut();
             let Some(&(row, _)) = inner.page_loc.get(page) else {

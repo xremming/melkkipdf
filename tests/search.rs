@@ -67,6 +67,153 @@ fn the_first_hit_is_the_one_from_the_page_being_read() {
     assert_eq!(h.current_page(), 13);
 }
 
+/// A 60 page document with 100 't's on every page, so that one 't' has more
+/// hits than are listed, and with "train" on pages 1, 38 and 50.
+fn timetable() -> Vec<Vec<&'static str>> {
+    const FILLER: &str = "tttttttttttttttttttttttttttttttttttttttttttttttttt";
+    let mut pages = vec![vec![FILLER, FILLER]; 60];
+    for page in [0, 37, 49] {
+        pages[page].push("train");
+    }
+    pages
+}
+
+#[test]
+fn a_common_first_letter_does_not_lose_the_readers_place() {
+    let h = indexed(&timetable());
+    h.viewer.go_to_page("40");
+    h.viewer.search_edited("t");
+    assert_eq!(h.current_page(), 40);
+    // The list is cut short on both sides of the hit gone to.
+    assert_eq!(h.window.get_search_results().row_count(), 2000);
+    assert_eq!(status(&h), "6003 matches, showing 2000 from page 30.");
+    let current = h.window.get_search_current() as usize;
+    assert_eq!(h.window.get_search_results().row_data(current).unwrap().page, 39);
+    h.viewer.search_step(-1);
+    assert_eq!(h.current_page(), 39, "the hit before was not listed");
+}
+
+#[test]
+fn hits_past_the_most_listed_are_listed_up_to_the_last() {
+    let h = indexed(&timetable());
+    h.viewer.go_to_page("60");
+    h.viewer.search_edited("t");
+    assert_eq!(h.current_page(), 60);
+    assert_eq!(h.window.get_search_results().row_count(), 2000);
+    assert_eq!(h.result_pages().last(), Some(&59));
+
+    let h = indexed(&timetable());
+    h.viewer.search_edited("t");
+    assert_eq!(status(&h), "6003 matches, showing the first 2000.");
+}
+
+/// Presses on the page being read and turns the wheel until the view is `pages`
+/// further down, with the button still held.
+fn drag_down(h: &Harness, pages: i32) {
+    let page = h.current_page();
+    h.viewer.select_from(page as usize - 1, 74.0, 79.0);
+    while h.current_page() < page + pages {
+        h.viewer.select_scroll(0.0, -400.0, false);
+    }
+}
+
+#[test]
+fn every_edit_searches_from_where_the_query_was_begun() {
+    let h = indexed(&timetable());
+    h.viewer.go_to_page("36");
+    // "tra" goes to page 38. Taking it back and typing on must not search
+    // from there, nor must a query that is found only further on.
+    for (query, page) in [("tra", 38), ("t", 36), ("train", 38)] {
+        h.viewer.search_edited(query);
+        wait(150);
+        assert_eq!(h.current_page(), page, "after {query:?}");
+    }
+
+    // Moving on, by stepping or otherwise, is where the next edit searches
+    // from.
+    h.viewer.search_step(1);
+    assert_eq!(h.current_page(), 50);
+    h.viewer.search_edited("trai");
+    wait(150);
+    assert_eq!(h.current_page(), 50);
+    h.viewer.go_to_page("20");
+    h.viewer.search_edited("train");
+    wait(150);
+    assert_eq!(h.current_page(), 38);
+    h.viewer.nav_page(1);
+    h.viewer.search_edited("trai");
+    wait(150);
+    assert_eq!(h.current_page(), 50);
+
+    // So is scrolling on with a drag.
+    h.viewer.go_to_page("30");
+    h.viewer.search_edited("train");
+    wait(150);
+    assert_eq!(h.current_page(), 38);
+    drag_down(&h, 5);
+    let dragged_to = h.current_page();
+    assert!((41..50).contains(&dragged_to), "dragged to page {dragged_to}");
+    h.viewer.select_done();
+    h.viewer.search_edited("trai");
+    wait(150);
+    assert_eq!(h.current_page(), 50);
+
+    // An emptied field begins a new query, from the page now being read.
+    h.viewer.search_edited("");
+    wait(150);
+    h.viewer.search_edited("t");
+    wait(150);
+    assert_eq!(h.current_page(), 50);
+}
+
+#[test]
+fn a_search_does_not_wrap_round_until_every_page_is_indexed() {
+    let mut pages = vec![vec!["nothing"]; 20];
+    pages[2] = vec!["needle"];
+    pages[16] = vec!["needle"];
+    let slices: Vec<&[&str]> = pages.iter().map(Vec::as_slice).collect();
+    let begin = || {
+        let h = Harness::uniform(20, 600.0, 800.0);
+        h.viewport(1000.0, 900.0);
+        h.viewer.go_to_page("15");
+        h.index_text_from(0, &slices[..5]);
+        h.viewer.search_edited("needle");
+        assert_eq!(h.current_page(), 15, "the view went back to an earlier hit");
+        assert_eq!(status(&h), "1 match so far.");
+        assert_eq!(h.window.get_search_current(), -1);
+        h
+    };
+    let h = begin();
+    // Asking for the next hit does not go back either.
+    h.viewer.search_step(1);
+    assert_eq!(h.current_page(), 15);
+    h.index_text_from(5, &slices[5..]);
+    wait(150);
+    assert_eq!(h.current_page(), 17);
+    assert_eq!(h.window.get_search_current(), 1);
+
+    // The reader moving on by hand is not pulled to the hit found later.
+    let h = begin();
+    h.viewer.go_to_page("8");
+    h.index_text_from(5, &slices[5..]);
+    wait(150);
+    assert_eq!(h.current_page(), 8);
+
+    // Nor is a drag that has scrolled on.
+    let h = begin();
+    drag_down(&h, 1);
+    let dragged_to = h.current_page();
+    h.index_text_from(5, &slices[5..]);
+    wait(150);
+    assert_eq!(h.current_page(), dragged_to);
+
+    // With nothing from the page on, the search wraps round at the end.
+    let h = begin();
+    h.index_text_from(5, &[&["nothing"][..]; 15]);
+    wait(150);
+    assert_eq!(h.current_page(), 3);
+}
+
 #[test]
 fn hits_are_outlined_on_their_pages() {
     let h = indexed(&book());
@@ -715,6 +862,51 @@ fn a_long_document_is_vectorized_in_batches_that_show_as_they_go() {
     assert_eq!(h.finish_vectorizing(), 2, "batches after the first");
     wait(100);
     assert_eq!(status(&h), "No related pages.");
+}
+
+#[test]
+fn the_view_follows_the_best_page_until_every_page_is_vectorized() {
+    let mut pages = vec![vec!["nothing to see here"]; 70];
+    pages[11] = vec!["the orient express leaves for somewhere"];
+    pages[50] = vec!["orient express"];
+    let begin = || {
+        let h = indexed(&pages);
+        h.viewer.set_search_mode(SearchMode::Meaning);
+        h.take_vectorized_batch();
+        wait(150);
+        h.viewer.search_edited("orient express");
+        wait(150);
+        assert_eq!(h.current_page(), 12);
+        h
+    };
+    let h = begin();
+    h.finish_vectorizing();
+    wait(150);
+    assert_eq!(h.result_pages(), [50, 11]);
+    assert_eq!(h.window.get_search_current(), 0);
+    assert_eq!(h.current_page(), 51, "the view stayed on the best of the first pages");
+
+    // Unless the reader has moved on.
+    let h = begin();
+    h.viewer.go_to_page("30");
+    h.finish_vectorizing();
+    wait(150);
+    assert_eq!(h.current_page(), 30);
+
+    // Or has a drag going on, for a selection or a screenshot.
+    let drags: [fn(&Harness); 3] = [
+        |h| h.viewer.select_from(11, 74.0, 79.0),
+        |h| h.viewer.capture_from(11, 74.0, 79.0),
+        |h| drag_down(h, 1),
+    ];
+    for drag in drags {
+        let h = begin();
+        drag(&h);
+        let dragged_to = h.current_page();
+        h.finish_vectorizing();
+        wait(150);
+        assert_eq!(h.current_page(), dragged_to, "the view left the drag");
+    }
 }
 
 #[test]

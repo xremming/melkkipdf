@@ -444,6 +444,26 @@ impl PageText {
         index == 0 || index == self.folded.len() || self.origin[index] != self.origin[index - 1]
     }
 
+    /// Every place `needle` is in `folded`, as byte ranges of it.
+    fn matches<'a>(&'a self, needle: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let mut from = 0;
+        std::iter::from_fn(move || {
+            while let Some(offset) = self.folded[from..].find(needle) {
+                let start = from + offset;
+                let end = start + needle.len();
+                if self.starts_character(start) && self.starts_character(end) {
+                    from = end;
+                    return Some((start, end));
+                }
+                // Part of one character's folding, as "s" is of 'ß' folded to
+                // "ss", is not a hit. A hit may still overlap this match, so
+                // the search goes on one character later rather than after it.
+                from = start + self.folded[start..].chars().next().map_or(1, char::len_utf8);
+            }
+            None
+        })
+    }
+
     /// The range of `text` that bytes `start` to `end` of `folded` came from,
     /// taking in any diacritics that follow as separate characters, since
     /// they belong to the letter before them.
@@ -506,43 +526,56 @@ pub struct Hit {
     pub end: usize,
 }
 
-/// What a search found: the first hits in document order, at most the limit
-/// it was given, and how many there are in all.
+/// What a search found: hits one after another in document order, at most the
+/// limit it was given, and how many there are in all.
 #[derive(Debug, Default)]
 pub struct Found {
     pub hits: Vec<Hit>,
     pub total: usize,
+    /// How many hits come before the first of `hits`.
+    pub skipped: usize,
+    /// The index in `hits` of the first one at or after the place the search
+    /// was asked to look from, if there is any.
+    pub first: Option<usize>,
 }
 
 /// Finds `query` in `pages`, ignoring case, diacritics, most punctuation, and
-/// how whitespace and lines break (see [`fold_into`]). Keeps at most `limit` hits
-/// but counts them all.
-pub fn search(pages: &[PageText], query: &str, limit: usize) -> Found {
+/// how whitespace and lines break (see [`fold_into`]). Counts every hit but
+/// keeps at most `limit`: when there are more, half of them from before the
+/// first hit at or after `from`, a page and a byte of its text, as far as
+/// there are that many on either side, so that the reader can step both ways
+/// from there. With no hit from there on, the first in the document are kept.
+pub fn search(pages: &[PageText], query: &str, limit: usize, from: (usize, usize)) -> Found {
     let Some(needle) = normalize(query) else {
         return Found::default();
     };
-    let mut found = Found::default();
+    let (mut total, mut before) = (0_usize, 0_usize);
     for (page, text) in pages.iter().enumerate() {
-        let mut from = 0;
-        while let Some(offset) = text.folded[from..].find(needle.as_str()) {
-            let start = from + offset;
-            let end = start + needle.len();
-            if !text.starts_character(start) || !text.starts_character(end) {
-                // Part of one character's folding, as "s" is of 'ß' folded to
-                // "ss", is not a hit. A hit may still overlap this match, so
-                // the search goes on one character later rather than after it.
-                from = start + text.folded[start..].chars().next().map_or(1, char::len_utf8);
-                continue;
+        for (start, _) in text.matches(&needle) {
+            total += 1;
+            if (page, text.origin[start] as usize) < from {
+                before += 1;
             }
-            found.total += 1;
-            if found.hits.len() < limit {
-                let (start, end) = text.source(start, end);
-                found.hits.push(Hit { page, start, end });
-            }
-            from = end;
         }
     }
-    found
+    if total == 0 {
+        return Found::default();
+    }
+    let any = before < total;
+    let skipped =
+        if any { before.saturating_sub(limit / 2).min(total.saturating_sub(limit)) } else { 0 };
+    let hits = pages
+        .iter()
+        .enumerate()
+        .flat_map(|(page, text)| text.matches(&needle).map(move |found| (page, text, found)))
+        .skip(skipped)
+        .take(limit)
+        .map(|(page, text, (start, end))| {
+            let (start, end) = text.source(start, end);
+            Hit { page, start, end }
+        })
+        .collect();
+    Found { hits, total, skipped, first: any.then(|| before - skipped) }
 }
 
 /// The unit vector the line of `characters` runs along, taken from the first
@@ -693,7 +726,12 @@ pub fn spawn_indexer(
 
 #[cfg(test)]
 mod tests {
-    use super::{Area, Hit, PageText, PageTextBuilder, Snippet, normalize, search};
+    use super::{Area, Found, Hit, PageText, PageTextBuilder, Snippet, normalize};
+
+    /// Searches from the start of the document.
+    fn search(pages: &[PageText], query: &str, limit: usize) -> Found {
+        super::search(pages, query, limit, (0, 0))
+    }
 
     /// A page with `lines` of text, each 10pt tall and 20pt apart, and each
     /// character 5pt wide.
@@ -741,6 +779,27 @@ mod tests {
         let found = search(&pages, "a", 2);
         assert_eq!(found.hits.len(), 2);
         assert_eq!(found.total, 5);
+    }
+
+    #[test]
+    fn the_hits_kept_are_those_around_where_the_search_looks_from() {
+        let pages = [page(&["a a a"]), page(&["b"]), page(&["a a a a"])];
+        let kept = |limit: usize, from: (usize, usize)| {
+            let found = super::search(&pages, "a", limit, from);
+            assert_eq!(found.total, 7);
+            let places: Vec<(usize, usize)> =
+                found.hits.iter().map(|hit| (hit.page, hit.start)).collect();
+            (places, found.skipped, found.first)
+        };
+        assert_eq!(kept(2, (0, 0)), (vec![(0, 0), (0, 2)], 0, Some(0)));
+        assert_eq!(kept(2, (1, 0)), (vec![(0, 4), (2, 0)], 2, Some(1)));
+        assert_eq!(kept(4, (1, 0)), (vec![(0, 2), (0, 4), (2, 0), (2, 2)], 1, Some(2)));
+        // From a place on a page, and as many before as it takes at the end.
+        assert_eq!(kept(4, (2, 5)), (vec![(2, 0), (2, 2), (2, 4), (2, 6)], 3, Some(3)));
+        // With nothing from there on, or room for all, from the first.
+        assert_eq!(kept(2, (3, 0)), (vec![(0, 0), (0, 2)], 0, None));
+        assert_eq!(kept(9, (1, 0)).1, 0);
+        assert_eq!(kept(9, (1, 0)).2, Some(3));
     }
 
     #[test]
