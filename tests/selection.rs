@@ -9,11 +9,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Scratch, pointer, write_text_pdf};
+use common::{HELVETICA, Scratch, pointer, write_drawn_pdf, write_text_pdf};
 use i_slint_backend_testing::mock_elapsed_time;
 use melkkipdf::testing::{Harness, Tabs, selection_areas};
-use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, Model};
 
 /// Where the harness's text sits on a page: lines start 72pt from the top,
 /// 14pt tall and 20pt apart, and characters are 7pt wide from 72pt in. This
@@ -429,4 +429,45 @@ fn a_real_documents_text_is_selected_where_it_is_drawn() {
     assert!((145.0..160.0).contains(&areas[0].0), "the first area starts at {}", areas[0].0);
     assert!((70.0..90.0).contains(&areas[0].1), "the first area is at {}", areas[0].1);
     assert!((70.0..74.0).contains(&areas[1].0), "the second area starts at {}", areas[1].0);
+}
+
+#[test]
+fn text_running_up_the_page_is_found_and_selected_by_the_word() {
+    // Two lines turned a quarter to the left, as a wide table on an upright
+    // page is, their baselines 200 and 220pt from the left and each starting
+    // 492pt from the page's top, beside an upright line.
+    let contents = "BT /F1 12 Tf 0 1 -1 0 200 300 Tm (alpha beta gamma) Tj ET \
+                    BT /F1 12 Tf 0 1 -1 0 220 300 Tm (delta epsilon zeta eta theta) Tj ET \
+                    BT /F1 12 Tf 300 400 Td (upright) Tj ET";
+    let directory = Scratch::new("selection-turned");
+    let path = directory.join("table.pdf");
+    write_drawn_pdf(&path, &[contents], &[], HELVETICA);
+    let t = Tabs::new();
+    t.open_file(&path);
+    t.finish_indexing();
+    let viewer = t.viewer(0);
+
+    // "alpha " is 33pt long at 12pt and "beta" 23pt, going up from there.
+    viewer.search_edited("beta");
+    let row = t.window.get_rows().row_data(0).unwrap();
+    let hit = row.left.highlights.row_data(0).expect("no outline");
+    assert!((432.0..440.0).contains(&hit.y), "the outline is at {}", hit.y);
+    assert!((20.0..27.0).contains(&hit.height), "the outline is {} tall", hit.height);
+    assert!(hit.x > 180.0 && hit.x + hit.width < 210.0, "{} by {}", hit.x, hit.width);
+
+    // A drag up the line, from the left half of the 'b' to the right of 'a'.
+    let select = |from: (f32, f32), to: (f32, f32)| {
+        viewer.select_from(0, from.0, from.1);
+        viewer.select_to(0, to.0, to.1);
+        viewer.select_done();
+        viewer.selected_text()
+    };
+    assert_eq!(select((196.0, 458.0), (196.0, 437.0)).as_deref(), Some("beta"));
+    let areas = selection_areas(&t.window, 0);
+    assert_eq!(areas.len(), 1, "{areas:?}");
+    assert!((20.0..27.0).contains(&areas[0].3), "the selection is {} tall", areas[0].3);
+    // Past the end of the line is its end, though the next line goes on.
+    assert_eq!(select((196.0, 458.0), (196.0, 350.0)).as_deref(), Some("beta gamma"));
+    // Upright text beside it is as easy to reach as ever.
+    assert_eq!(select((295.0, 388.0), (400.0, 388.0)).as_deref(), Some("upright"));
 }

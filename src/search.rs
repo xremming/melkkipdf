@@ -23,7 +23,7 @@ use icu_properties::{
     CodePointMapData, CodePointMapDataBorrowed, CodePointSetData, CodePointSetDataBorrowed,
 };
 use mupdf::text_page::TextBlockType;
-use mupdf::{Document, TextPageFlags};
+use mupdf::{Document, Quad, TextPageFlags};
 use slint::Weak;
 
 use crate::MainWindow;
@@ -40,6 +40,11 @@ const CONTEXT_AFTER: usize = 60;
 /// How often the indexer hands over the pages it has read, so the first
 /// searches see pages as they come rather than all of them at the end.
 const INDEX_BATCH: Duration = Duration::from_millis(100);
+
+/// How far a line's direction may be off the page's edges, as the sine of the
+/// angle, and still count as along them. The text layer of a scan is often a
+/// degree or two off.
+const LINE_TILT: f32 = 0.1;
 
 /// One page's text in reading order, with where each character sits.
 #[derive(Clone, Debug, Default)]
@@ -63,19 +68,74 @@ pub struct PageText {
     /// after a space. Selection finds glyphs by where they are and needs
     /// their text, the other way round from [`Self::areas`].
     pub(crate) byte_of_glyph: Vec<u32>,
-    /// Each glyph's left and right edge in points from the page's left, and
-    /// the line it is on. Glyphs come in reading order, so a line's glyphs
-    /// are together and lines never go back.
+    /// Where each glyph starts and ends along its line, and the line it is
+    /// on. Glyphs come in reading order, so a line's glyphs are together and
+    /// lines never go back.
     pub(crate) glyphs: Vec<Glyph>,
-    /// Each line's top and bottom in points from the page's top.
-    pub(crate) lines: Vec<(f32, f32)>,
+    /// Each line's direction and thickness.
+    pub(crate) lines: Vec<Line>,
 }
 
+/// A character on the page, as how far along its line (see [`Line::place`])
+/// its near and far edges are. Its other two edges are taken to be the
+/// line's, to keep down the size of the index, which has one of these for
+/// every character of the document.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Glyph {
-    pub(crate) x0: f32,
-    pub(crate) x1: f32,
+    pub(crate) start: f32,
+    pub(crate) end: f32,
     pub(crate) line: u32,
+}
+
+/// A line of text, which may run any way across the page: a wide table is
+/// often printed sideways, and Japanese may be written down the page.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Line {
+    /// The unit vector the text runs along, `(1.0, 0.0)` for upright text.
+    direction: (f32, f32),
+    /// The line's edges across its direction, its top and bottom for upright
+    /// text, in points from the page's corner.
+    pub(crate) top: f32,
+    pub(crate) bottom: f32,
+}
+
+impl Line {
+    #[cfg(any(test, feature = "testing"))]
+    fn upright(top: f32, bottom: f32) -> Self {
+        Self { direction: (1.0, 0.0), top, bottom }
+    }
+
+    /// The point `x`, `y` points from the page's top-left corner as how far
+    /// it is along the line's direction and across it. For upright text that
+    /// is `x` and `y` themselves.
+    pub(crate) fn place(&self, x: f32, y: f32) -> (f32, f32) {
+        let (dx, dy) = self.direction;
+        (x * dx + y * dy, y * dx - x * dy)
+    }
+
+    /// Whether `other` runs the same way, so that how far along and across
+    /// the two a point is can be compared.
+    pub(crate) fn is_parallel_to(&self, other: &Self) -> bool {
+        let ((ax, ay), (bx, by)) = (self.direction, other.direction);
+        ax * bx + ay * by > 1.0 - LINE_TILT * LINE_TILT / 2.0
+    }
+
+    /// The smallest upright rectangle around the part of the line between
+    /// `start` and `end` along it.
+    fn area(&self, start: f32, end: f32) -> Area {
+        let (dx, dy) = self.direction;
+        let span = |a: f32, b: f32| (a.min(b), a.max(b));
+        let (along_x0, along_x1) = span(start * dx, end * dx);
+        let (across_x0, across_x1) = span(-self.top * dy, -self.bottom * dy);
+        let (along_y0, along_y1) = span(start * dy, end * dy);
+        let (across_y0, across_y1) = span(self.top * dx, self.bottom * dx);
+        Area {
+            x: along_x0 + across_x0,
+            y: along_y0 + across_y0,
+            width: (along_x1 - along_x0) + (across_x1 - across_x0),
+            height: (along_y1 - along_y0) + (across_y1 - across_y0),
+        }
+    }
 }
 
 /// A rectangle on a page in points from its top-left corner.
@@ -108,20 +168,26 @@ pub struct PageTextBuilder {
 }
 
 impl PageTextBuilder {
-    /// Starts a line spanning `top` to `bottom` points from the page's top.
+    /// Starts a line spanning `top` to `bottom` points from the page's top, for
+    /// tests.
+    #[cfg(any(test, feature = "testing"))]
     pub fn start_line(&mut self, top: f32, bottom: f32) {
+        self.start_line_along(Line::upright(top, bottom));
+    }
+
+    fn start_line_along(&mut self, line: Line) {
         // A word hyphenated at the end of the line goes on on the next, so
         // only `text` gets a space there, for the snippet, and the word is
         // still found whole. So is a compound such as "well-known" that
         // breaks after its own hyphen, as the hyphen folds away within a
         // line too.
-        let line = self.page.text.trim_end_matches(' ');
-        if ends_in_hyphen(line) {
+        let before = self.page.text.trim_end_matches(' ');
+        if ends_in_hyphen(before) {
             self.joining = true;
             // A space the line ends with comes after the hyphen, so it does
             // not end the word either.
-            if line.len() < self.page.text.len()
-                && self.page.origin.last() == Some(&(line.len() as u32))
+            if before.len() < self.page.text.len()
+                && self.page.origin.last() == Some(&(before.len() as u32))
             {
                 self.page.folded.pop();
                 self.page.origin.pop();
@@ -136,19 +202,20 @@ impl PageTextBuilder {
         }
         self.push_space(BETWEEN_LINES);
         self.broken = true;
-        self.page.lines.push((top, bottom));
+        self.page.lines.push(line);
     }
 
-    /// Adds a character spanning `x0` to `x1` points from the page's left.
-    pub fn push(&mut self, character: char, x0: f32, x1: f32) {
+    /// Adds a character spanning `start` to `end` along the line, which for
+    /// upright text is points from the page's left.
+    pub fn push(&mut self, character: char, start: f32, end: f32) {
         let line = self.page.lines.len().saturating_sub(1) as u32;
         let glyph = self.page.glyphs.len() as u32;
-        self.page.glyphs.push(Glyph { x0, x1, line });
+        self.page.glyphs.push(Glyph { start, end, line });
         self.page.byte_of_glyph.push(self.page.text.len() as u32);
         if character.is_whitespace() {
             self.push_space(glyph);
         } else {
-            let start = self.page.text.len() as u32;
+            let byte = self.page.text.len() as u32;
             self.push_text(character, glyph);
             let folded_from = self.page.folded.len();
             fold_into(character, &mut self.page.folded);
@@ -160,7 +227,7 @@ impl PageTextBuilder {
                 self.joining = false;
                 self.broken = false;
             }
-            self.page.origin.extend(std::iter::repeat_n(start, added));
+            self.page.origin.extend(std::iter::repeat_n(byte, added));
         }
     }
 
@@ -400,19 +467,16 @@ impl PageText {
                 continue;
             };
             match areas.last_mut() {
-                Some((line, x0, x1)) if *line == glyph.line => {
-                    *x0 = x0.min(glyph.x0);
-                    *x1 = x1.max(glyph.x1);
+                Some((line, start, end)) if *line == glyph.line => {
+                    *start = start.min(glyph.start);
+                    *end = end.max(glyph.end);
                 }
-                _ => areas.push((glyph.line, glyph.x0, glyph.x1)),
+                _ => areas.push((glyph.line, glyph.start, glyph.end)),
             }
         }
         areas
             .into_iter()
-            .map(|(line, x0, x1)| {
-                let (top, bottom) = self.lines[line as usize];
-                Area { x: x0, y: top, width: x1 - x0, height: bottom - top }
-            })
+            .map(|(line, start, end)| self.lines[line as usize].area(start, end))
             .collect()
     }
 
@@ -481,6 +545,24 @@ pub fn search(pages: &[PageText], query: &str, limit: usize) -> Found {
     found
 }
 
+/// The unit vector the line of `characters` runs along, taken from the first
+/// that has any width: the top edge of a character's quad goes the way the
+/// text does. Text within [`LINE_TILT`] of the page's edges is taken to run
+/// along them.
+fn line_direction(characters: &[(char, Quad)]) -> (f32, f32) {
+    let run = characters.iter().find_map(|(_, quad)| {
+        let (dx, dy) = (quad.ur.x - quad.ul.x, quad.ur.y - quad.ul.y);
+        let length = dx.hypot(dy);
+        (length > 0.0).then(|| (dx / length, dy / length))
+    });
+    match run {
+        None => (1.0, 0.0),
+        Some((dx, dy)) if dy.abs() < LINE_TILT => (dx.signum(), 0.0),
+        Some((dx, dy)) if dx.abs() < LINE_TILT => (0.0, dy.signum()),
+        Some(run) => run,
+    }
+}
+
 /// Reads one page's text and where each character sits.
 fn read_page(document: &Document, index: i32) -> Result<PageText, mupdf::Error> {
     let page = document.load_page(index)?;
@@ -492,17 +574,30 @@ fn read_page(document: &Document, index: i32) -> Result<PageText, mupdf::Error> 
             continue;
         }
         for line in block.lines() {
-            let line_bounds = line.bounds();
-            builder.start_line(line_bounds.y0 - bounds.y0, line_bounds.y1 - bounds.y0);
-            for character in line.chars() {
-                let Some(text) = character.char() else {
-                    continue;
-                };
-                let quad = character.quad();
-                let xs = [quad.ul.x, quad.ur.x, quad.ll.x, quad.lr.x];
-                let x0 = xs.iter().copied().fold(f32::INFINITY, f32::min) - bounds.x0;
-                let x1 = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) - bounds.x0;
-                builder.push(text, x0, x1);
+            let characters: Vec<(char, Quad)> = line
+                .chars()
+                .filter_map(|character| Some((character.char()?, character.quad())))
+                .collect();
+            let mut line = Line {
+                direction: line_direction(&characters),
+                top: f32::INFINITY,
+                bottom: f32::NEG_INFINITY,
+            };
+            let mut edges = Vec::with_capacity(characters.len());
+            for (_, quad) in &characters {
+                let (mut start, mut end) = (f32::INFINITY, f32::NEG_INFINITY);
+                for corner in [&quad.ul, &quad.ur, &quad.ll, &quad.lr] {
+                    let (along, across) = line.place(corner.x - bounds.x0, corner.y - bounds.y0);
+                    start = start.min(along);
+                    end = end.max(along);
+                    line.top = line.top.min(across);
+                    line.bottom = line.bottom.max(across);
+                }
+                edges.push((start, end));
+            }
+            builder.start_line_along(line);
+            for ((character, _), (start, end)) in characters.into_iter().zip(edges) {
+                builder.push(character, start, end);
             }
         }
     }

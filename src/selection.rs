@@ -6,7 +6,7 @@
 //! untouched, and its outline on the page comes from [`PageText::areas`] like
 //! a search hit's.
 
-use crate::search::{BETWEEN_LINES, PageText, SOFT_HYPHEN};
+use crate::search::{BETWEEN_LINES, Line, PageText, SOFT_HYPHEN};
 
 /// A place in the document's text: a page and a byte offset into that page's
 /// text. Ordered by page, then by offset, so two of them sort into document
@@ -66,32 +66,47 @@ impl PageText {
     /// page's top-left corner, or `None` on a page without text. The nearest
     /// line is found first, by how far the point is above or below it and
     /// then by how far to its side, so a point in the gutter between two
-    /// columns goes to the column it is level with. On that line the point
+    /// columns goes to the column it is level with. Those are taken the way
+    /// the text runs, and among lines running different ways, as a sideways
+    /// note beside upright text, the nearest wins. On that line the point
     /// falls before or after the nearest glyph, whichever half of it the
     /// point is on, and a point past the line's end is the end of the line.
     pub fn position_at(&self, x: f32, y: f32) -> Option<usize> {
-        let mut nearest: Option<(f32, f32, std::ops::Range<usize>)> = None;
-        for (line, &(top, bottom)) in self.lines.iter().enumerate() {
-            let glyphs = self.line_glyphs(line as u32);
+        struct Nearest<'a> {
+            line: &'a Line,
+            glyphs: std::ops::Range<usize>,
+            across: f32,
+            along: f32,
+        }
+        // The nearest line of each direction there is.
+        let mut nearest: Vec<Nearest> = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let glyphs = self.line_glyphs(index as u32);
             if glyphs.is_empty() {
                 continue;
             }
-            let x0 = self.glyphs[glyphs.clone()].iter().map(|g| g.x0).fold(f32::INFINITY, f32::min);
-            let x1 =
-                self.glyphs[glyphs.clone()].iter().map(|g| g.x1).fold(f32::NEG_INFINITY, f32::max);
-            let dy = (top - y).max(y - bottom).max(0.0);
-            let dx = (x0 - x).max(x - x1).max(0.0);
-            let closer = nearest.as_ref().is_none_or(|&(best_dy, best_dx, _)| {
-                dy < best_dy || (dy == best_dy && dx < best_dx)
-            });
-            if closer {
-                nearest = Some((dy, dx, glyphs));
+            let (start, end) = self.glyphs[glyphs.clone()]
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(start, end), glyph| {
+                    (start.min(glyph.start), end.max(glyph.end))
+                });
+            let (at, level) = line.place(x, y);
+            let across = (line.top - level).max(level - line.bottom).max(0.0);
+            let along = (start - at).max(at - end).max(0.0);
+            let candidate = Nearest { line, glyphs, across, along };
+            match nearest.iter_mut().find(|best| best.line.is_parallel_to(line)) {
+                Some(best) if (across, along) < (best.across, best.along) => *best = candidate,
+                Some(_) => {}
+                None => nearest.push(candidate),
             }
         }
-        let (_, _, glyphs) = nearest?;
+        let Nearest { line, glyphs, .. } = nearest
+            .into_iter()
+            .min_by(|a, b| a.across.hypot(a.along).total_cmp(&b.across.hypot(b.along)))?;
+        let (at, _) = line.place(x, y);
         let distance = |glyph: usize| {
             let g = &self.glyphs[glyph];
-            (g.x0 - x).max(x - g.x1).max(0.0)
+            (g.start - at).max(at - g.end).max(0.0)
         };
         // The first of the nearest glyphs, so a point between two glyphs
         // that touch goes after the first, which the midpoint test below
@@ -101,7 +116,7 @@ impl PageText {
             .min_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)))
             .expect("a line with glyphs has a nearest one");
         let g = &self.glyphs[glyph];
-        let byte = if x < (g.x0 + g.x1) / 2.0 {
+        let byte = if at < (g.start + g.end) / 2.0 {
             self.byte_of_glyph[glyph] as usize
         } else {
             self.glyph_end(glyph)
