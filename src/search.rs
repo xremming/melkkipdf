@@ -57,6 +57,11 @@ pub struct PageText {
     /// folds away can leave two in a row, and none where a line ends in a
     /// hyphen or breaks text in a script written without spaces.
     folded: String,
+    /// The bytes of `folded` that begin a line after one that ends in an
+    /// ordinary hyphen. It may have split a word, as `folded` has it, or be
+    /// one a space comes after, as in "pre- and post-war", so a query's space
+    /// is found there too.
+    hyphen_breaks: Vec<u32>,
     /// For each byte of `folded`, where the character of `text` it came from
     /// starts. Folding changes lengths, as 'ß' to "ss" and 'é' to "e", so a
     /// hit in `folded` needs this to find its text.
@@ -162,6 +167,8 @@ pub struct PageTextBuilder {
     /// Whether a line ended in a hyphen and nothing searchable has come
     /// since, so the word it split goes on without a space in `folded`.
     joining: bool,
+    /// Whether that hyphen was an ordinary one, which a space may come after.
+    suspended: bool,
     /// Whether a line has started and nothing searchable has come since, so
     /// a space `folded` ends with may stand for no more than the line break.
     broken: bool,
@@ -184,6 +191,7 @@ impl PageTextBuilder {
         let before = self.page.text.trim_end_matches(' ');
         if ends_in_hyphen(before) {
             self.joining = true;
+            self.suspended = !before.ends_with(SOFT_HYPHEN);
             // A space the line ends with comes after the hyphen, so it does
             // not end the word either.
             if before.len() < self.page.text.len()
@@ -223,6 +231,9 @@ impl PageTextBuilder {
             if added > 0 {
                 if self.broken {
                     self.join_unspaced(folded_from);
+                }
+                if self.joining && self.suspended {
+                    self.page.hyphen_breaks.push(folded_from as u32);
                 }
                 self.joining = false;
                 self.broken = false;
@@ -293,6 +304,7 @@ impl PageTextBuilder {
         page.text.shrink_to_fit();
         page.folded.shrink_to_fit();
         page.origin.shrink_to_fit();
+        page.hyphen_breaks.shrink_to_fit();
         page.glyph_of_byte.shrink_to_fit();
         page.byte_of_glyph.shrink_to_fit();
         page.glyphs.shrink_to_fit();
@@ -444,14 +456,39 @@ impl PageText {
         index == 0 || index == self.folded.len() || self.origin[index] != self.origin[index - 1]
     }
 
+    /// Where `needle` ends in `folded` if it is there from byte `start` on,
+    /// with each of its spaces a space there or one of `hyphen_breaks`.
+    fn match_end(&self, start: usize, needle: &str) -> Option<usize> {
+        let mut end = start;
+        for (index, word) in needle.split(' ').enumerate() {
+            if index > 0 {
+                if self.folded[end..].starts_with(' ') {
+                    end += 1;
+                } else if self.hyphen_breaks.binary_search(&(end as u32)).is_err() {
+                    return None;
+                }
+            }
+            if !self.folded[end..].starts_with(word) {
+                return None;
+            }
+            end += word.len();
+        }
+        Some(end)
+    }
+
     /// Every place `needle` is in `folded`, as byte ranges of it.
     fn matches<'a>(&'a self, needle: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        // Only a space can be one of the breaks, so the first word is there
+        // as it is wherever the needle is.
+        let first_word = needle.split(' ').next().unwrap_or(needle);
         let mut from = 0;
         std::iter::from_fn(move || {
-            while let Some(offset) = self.folded[from..].find(needle) {
+            while let Some(offset) = self.folded[from..].find(first_word) {
                 let start = from + offset;
-                let end = start + needle.len();
-                if self.starts_character(start) && self.starts_character(end) {
+                if self.starts_character(start)
+                    && let Some(end) = self.match_end(start, needle)
+                    && self.starts_character(end)
+                {
                     from = end;
                     return Some((start, end));
                 }
@@ -972,6 +1009,16 @@ mod tests {
         }
         assert_eq!(found(&compound, "known fact"), ["known fact"]);
         assert_eq!(found(&["cafe\u{301}-", "bar"], "café-bar"), ["cafe\u{301}- bar"]);
+        // A hyphen may also stand for a word left out, and then a space comes
+        // after it, which finds the phrase whether or not the line breaks.
+        let nachteile = ["Vor-", "und Nachteile, vor-", "und nachher"];
+        assert_eq!(found(&nachteile, "Vor- und Nachteile"), ["Vor- und Nachteile"]);
+        assert_eq!(found(&nachteile, "vor und"), ["Vor- und", "vor- und"]);
+        assert_eq!(found(&nachteile, "Vor- und Nachteile, vor- und nachher").len(), 1);
+        assert_eq!(found(&["pre- ", "and post-", "war"], "pre- and post-war").len(), 1);
+        assert_eq!(found(&["pre-", "", "and post-war"], "pre- and post-war").len(), 1);
+        // A soft hyphen is only ever there to split a word.
+        assert_eq!(found(&["hyphen\u{AD}", "ation"], "hyphen ation"), Vec::<String>::new());
         // A dash after a space or a range is not a broken word.
         assert_eq!(found(&["red -", "green"], "red green"), ["red - green"]);
         assert_eq!(found(&["1990-", "1995"], "1990 1995"), ["1990- 1995"]);
@@ -1004,6 +1051,22 @@ mod tests {
                 Area { x: 0.0, y: 20.0, width: 25.0, height: 10.0 },
             ]
         );
+    }
+
+    #[test]
+    fn a_phrase_across_a_hyphen_has_an_area_per_line_however_it_is_read() {
+        let pages = [page(&["die Vor-", "und Nachteile"])];
+        for query in ["vor- und", "vorund"] {
+            let hit = search(&pages, query, 1).hits[0];
+            assert_eq!(
+                pages[0].areas(hit.start, hit.end),
+                [
+                    Area { x: 20.0, y: 0.0, width: 20.0, height: 10.0 },
+                    Area { x: 0.0, y: 20.0, width: 15.0, height: 10.0 },
+                ],
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -1051,6 +1114,7 @@ mod tests {
         assert_eq!(page.text.capacity(), page.text.len());
         assert_eq!(page.folded.capacity(), page.folded.len());
         assert_eq!(page.origin.capacity(), page.origin.len());
+        assert_eq!(page.hyphen_breaks.capacity(), page.hyphen_breaks.len());
         assert_eq!(page.glyph_of_byte.capacity(), page.glyph_of_byte.len());
         assert_eq!(page.byte_of_glyph.capacity(), page.byte_of_glyph.len());
         assert_eq!(page.glyphs.capacity(), page.glyphs.len());
