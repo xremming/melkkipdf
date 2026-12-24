@@ -5,7 +5,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
@@ -50,6 +50,9 @@ fn a_document_whose_name_is_not_utf8_reaches_the_running_viewer() {
         stream.set_nonblocking(false).unwrap();
         let mut request = Vec::new();
         stream.read_to_end(&mut request).unwrap();
+        // It exits only once told that the document was taken.
+        assert!(program.try_wait().unwrap().is_none());
+        stream.write_all(&[1]).unwrap();
         request
     });
     if request.is_none() {
@@ -58,6 +61,6 @@ fn a_document_whose_name_is_not_utf8_reaches_the_running_viewer() {
     let status = program.wait().unwrap();
     let _ = fs::remove_dir_all(&scratch);
 
-    assert_eq!(request.as_deref(), Some(b"/docs/caf\xe9.pdf\0".as_slice()));
+    assert_eq!(request.as_deref(), Some(b"\0/docs/caf\xe9.pdf\0".as_slice()));
     assert!(status.success(), "the program ended with {status}");
 }

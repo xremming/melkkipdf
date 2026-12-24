@@ -1116,12 +1116,12 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
 
     #[cfg(unix)]
     if let Some(listener) = listener {
-        let (requests, received) = mpsc::channel();
+        let (requests, received) = mpsc::channel::<instance::Request>();
         window.on_documents_requested({
             let app = app.clone();
             move || {
-                while let Ok(paths) = received.try_recv() {
-                    app.open_requested(paths);
+                while let Ok(request) = received.try_recv() {
+                    request.take(|paths| app.open_requested(paths));
                 }
             }
         });
