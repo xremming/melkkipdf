@@ -220,7 +220,16 @@ impl PageTextBuilder {
             self.page.folded.pop();
             self.page.origin.pop();
         }
-        let page = self.page;
+        let mut page = self.page;
+        // Grown a character at a time, the buffers end up with room for up to
+        // as much again, and the index lives as long as the tab.
+        page.text.shrink_to_fit();
+        page.folded.shrink_to_fit();
+        page.origin.shrink_to_fit();
+        page.glyph_of_byte.shrink_to_fit();
+        page.byte_of_glyph.shrink_to_fit();
+        page.glyphs.shrink_to_fit();
+        page.lines.shrink_to_fit();
         // Searching slices `text` at these offsets and tells characters apart
         // by them, so a mistake here would panic or lose hits far from it.
         debug_assert_eq!(page.glyph_of_byte.len(), page.text.len());
@@ -839,6 +848,19 @@ mod tests {
         assert_eq!(found, "sought");
         assert!(before.starts_with('…') && before.ends_with("the word "), "{before:?}");
         assert_eq!(after, ", then more.");
+    }
+
+    #[test]
+    fn a_page_keeps_no_spare_room() {
+        let line = "x".repeat(100);
+        let page = page(&[line.as_str(); 25]);
+        assert_eq!(page.text.capacity(), page.text.len());
+        assert_eq!(page.folded.capacity(), page.folded.len());
+        assert_eq!(page.origin.capacity(), page.origin.len());
+        assert_eq!(page.glyph_of_byte.capacity(), page.glyph_of_byte.len());
+        assert_eq!(page.byte_of_glyph.capacity(), page.byte_of_glyph.len());
+        assert_eq!(page.glyphs.capacity(), page.glyphs.len());
+        assert_eq!(page.lines.capacity(), page.lines.len());
     }
 
     #[test]
