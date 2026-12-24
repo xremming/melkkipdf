@@ -110,10 +110,11 @@ impl PageText {
     }
 
     /// The word around `byte`: the run of text without spaces it is in, or
-    /// the space itself when it is on one.
+    /// the space itself when it is on one. A line break is not on the page,
+    /// so there it is the word the line ends with.
     pub fn word_at(&self, byte: usize) -> (usize, usize) {
         let byte = byte.min(self.text.len());
-        if self.text[byte..].starts_with(' ') {
+        if self.text[byte..].starts_with(' ') && self.glyph_of_byte[byte] != BETWEEN_LINES {
             return (byte, byte + 1);
         }
         let start = self.text[..byte].rfind(' ').map_or(0, |space| space + 1);
@@ -257,6 +258,18 @@ mod tests {
         let page = page(&["the hyphen\u{AD}", "ation of", "words"]);
         assert_eq!(page.copied_text(0, page.len()), "the hyphenation of\nwords");
         assert_eq!(page.copied_text(4, 18), "hyphenation");
+    }
+
+    #[test]
+    fn a_line_ending_in_a_space_still_ends_there() {
+        let page = page(&["the first ", "hyphen\u{AD} ", "ation  ", "", "last "]);
+        assert_eq!(page.copied_text(0, page.len()), "the first\nhyphenation\nlast");
+        assert_eq!(page.line_at(5), (0, 9));
+        assert_eq!(page.line_at(12), (10, 18));
+        // The space is off the end of the line's text, so a point on it goes
+        // to that end, and the word there is the line's last.
+        assert_eq!(page.position_at(47.0, 5.0), Some(9));
+        assert_eq!(page.word_at(9), (4, 9));
     }
 
     #[test]

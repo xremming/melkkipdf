@@ -26,8 +26,8 @@ use slint::Weak;
 use crate::MainWindow;
 use crate::render::page_count;
 
-/// Marks a byte of the index's text that no character on the page produced:
-/// the space put between two lines.
+/// Marks the byte of the index's text that stands for a line break: the space
+/// put between two lines, or the one the first of them ends with.
 pub(crate) const BETWEEN_LINES: u32 = u32::MAX;
 
 /// Characters of context shown before and after a hit in the results list.
@@ -107,8 +107,24 @@ impl PageTextBuilder {
         // A word hyphenated with a soft hyphen at the end of the line goes on
         // on the next, so only `text` gets a space there, for the snippet,
         // and the word is still found whole.
-        if self.page.text.ends_with(SOFT_HYPHEN) {
+        let line = self.page.text.trim_end_matches(' ');
+        if line.ends_with(SOFT_HYPHEN) {
             self.joining = true;
+            // A space the line ends with comes after the hyphen, so it does
+            // not end the word either.
+            if line.len() < self.page.text.len()
+                && self.page.origin.last() == Some(&(line.len() as u32))
+            {
+                self.page.folded.pop();
+                self.page.origin.pop();
+            }
+        }
+        // Many PDFs end each line with a space of its own, which then stands
+        // for the break, since copying and selecting by the line look for it.
+        if self.page.text.ends_with(' ')
+            && let Some(glyph) = self.page.glyph_of_byte.last_mut()
+        {
+            *glyph = BETWEEN_LINES;
         }
         self.push_space(BETWEEN_LINES);
         self.page.lines.push((top, bottom));
@@ -670,6 +686,10 @@ mod tests {
         let gapped = ["hyphen\u{AD}", "", "ation"];
         assert_eq!(found(&gapped, "hyphenation"), ["hyphen\u{AD} ation"]);
         assert_eq!(found(&gapped, "ation"), ["ation"]);
+        // Or past a space the line itself ends with.
+        assert_eq!(found(&["hyphen\u{AD} ", "ation"], "hyphenation"), ["hyphen\u{AD} ation"]);
+        // A space before the hyphen still ends the word it follows.
+        assert_eq!(found(&["a \u{AD} ", "b"], "a b"), ["a \u{AD} b"]);
     }
 
     #[test]
