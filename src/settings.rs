@@ -1238,7 +1238,17 @@ mod tests {
                 scope.spawn(move || {
                     for page in 0..10 {
                         store.toggle_bookmark(Path::new(&format!("/docs/{viewer}.pdf")), page);
-                        store.save_now();
+                        store.save();
+                        assert!(store.flush(Duration::from_secs(30)), "saving took too long");
+                    }
+                    // On a slow disk the others can keep the file locked for
+                    // longer than a save waits, and what it could not write
+                    // then goes with the next one, as it does in the viewer.
+                    let started = Instant::now();
+                    while !store.changes.is_empty() {
+                        assert!(started.elapsed() < Duration::from_secs(30), "never saved");
+                        store.save();
+                        assert!(store.flush(Duration::from_secs(30)), "saving took too long");
                     }
                 });
             }
