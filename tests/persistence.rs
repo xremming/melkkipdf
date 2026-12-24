@@ -125,8 +125,101 @@ fn settings_and_tabs_survive_a_restart() {
 
     // The other tab kept the defaults it was left with.
     run.window.invoke_select_tab(1);
+    run.finish_loading();
     assert_eq!(run.window.get_spread_mode(), 0);
     assert!(run.window.get_continuous());
+}
+
+#[test]
+fn only_the_tab_shown_is_loaded_until_the_others_are_looked_at() {
+    let directory = Scratch::new("lazy");
+    let settings = directory.join("documents.json");
+    let paths = ["a.pdf", "b.pdf", "c.pdf"].map(|name| directory.join(name));
+    {
+        let run = run_with(&settings);
+        for path in &paths {
+            write_pdf(path, 6);
+            run.open_file(path);
+        }
+        run.window.invoke_select_tab(2);
+        run.viewer(2).go_to_page("5");
+        run.window.invoke_toggle_bookmark();
+        run.window.invoke_select_tab(1);
+        run.save();
+    }
+
+    // The others are there by name from the start. A run that never looks at
+    // them keeps them for the next, along with their views.
+    for _ in 0..2 {
+        let run = run_with(&settings);
+        run.restore();
+        assert_eq!(run.titles(), ["a.pdf", "b.pdf", "c.pdf"]);
+        assert_eq!(run.active_tab(), 1);
+        assert_eq!(run.loaded(), [false, true, false]);
+        run.save();
+    }
+
+    let run = run_with(&settings);
+    run.restore();
+    run.window.invoke_select_tab(2);
+    assert_eq!(run.status(), "Loading c.pdf…");
+    run.finish_loading();
+    assert_eq!(run.loaded(), [false, true, true]);
+    assert_eq!(run.window.get_current_page(), 5);
+    assert_eq!(run.flags().len(), 1);
+
+    // Closing down to a tab not looked at yet shows it, so loads it.
+    run.window.invoke_close_tab(2);
+    run.window.invoke_close_tab(1);
+    run.finish_loading();
+    assert_eq!(run.titles(), ["a.pdf"]);
+    assert_eq!(run.window.get_page_count(), 6);
+}
+
+#[test]
+fn opening_a_restored_document_shows_and_loads_its_tab() {
+    let directory = Scratch::new("restored-again");
+    let settings = directory.join("documents.json");
+    let (a, b) = (directory.join("a.pdf"), directory.join("b.pdf"));
+    write_pdf(&a, 2);
+    write_pdf(&b, 3);
+    {
+        let run = run_with(&settings);
+        run.open_file(&a);
+        run.open_file(&b);
+        run.save();
+    }
+
+    let run = run_with(&settings);
+    run.restore();
+    assert_eq!(run.loaded(), [false, true]);
+    run.open_file(&a);
+    assert_eq!(run.titles(), ["a.pdf", "b.pdf"]);
+    assert_eq!(run.active_tab(), 0);
+    assert_eq!(run.window.get_page_count(), 2);
+}
+
+#[test]
+fn the_neighbour_of_a_shown_document_gone_since_last_time_is_shown() {
+    let directory = Scratch::new("shown-gone");
+    let settings = directory.join("documents.json");
+    let paths = ["a.pdf", "b.pdf", "c.pdf"].map(|name| directory.join(name));
+    {
+        let run = run_with(&settings);
+        for path in &paths {
+            write_pdf(path, 2);
+            run.open_file(path);
+        }
+        run.window.invoke_select_tab(1);
+        run.save();
+    }
+    std::fs::remove_file(&paths[1]).unwrap();
+
+    let run = run_with(&settings);
+    run.restore();
+    assert_eq!(run.titles(), ["a.pdf", "c.pdf"]);
+    assert_eq!(run.active_tab(), 1);
+    assert_eq!(run.loaded(), [false, true]);
 }
 
 #[test]

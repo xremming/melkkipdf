@@ -86,7 +86,8 @@ and about 500 MB. `mise run test:model` runs the tests that need it.
 
 - Tabs for keeping several documents open, with documents opened while the
   viewer runs added as tabs to its window
-- Reopens your tabs and each document's view where you left off
+- Reopens your tabs and each document's view where you left off, reading each
+  document once you look at its tab, so a start with many tabs stays quick
 - Continuous and single-page reading modes
 - Single, odd, and even page spreads
 - Zoom, fit-width, and fit-page, and zooming with a pinch on a Mac's trackpad

@@ -693,7 +693,7 @@ impl Tabs {
     }
 
     /// Reopens the tabs saved last time, as a real run does on start, and
-    /// waits for their documents to load.
+    /// waits for the document of the one shown to load.
     pub fn restore(&self) {
         self.app.restore_session();
         self.finish_loading();
@@ -707,6 +707,11 @@ impl Tabs {
     /// The viewer of the tab at `index`. Panics while its document is loading.
     pub fn viewer(&self, index: usize) -> Rc<Viewer> {
         self.app.tabs.borrow()[index].viewer.clone().expect("the document is still loading")
+    }
+
+    /// Whether each tab's document has been loaded, in tab order.
+    pub fn loaded(&self) -> Vec<bool> {
+        self.app.tabs.borrow().iter().map(|tab| tab.viewer.is_some()).collect()
     }
 
     /// The titles the tab strip shows, in order.

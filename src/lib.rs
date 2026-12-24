@@ -122,7 +122,8 @@ struct Tab {
     path: PathBuf,
     title: SharedString,
     /// The document's viewer, or `None` while the document is still being
-    /// read, which takes a while for a long one.
+    /// read, which takes a while for a long one, or waits to be: a tab from
+    /// last time is only read once it is shown.
     viewer: Option<Rc<Viewer>>,
     outline: ModelRc<OutlineItem>,
     /// The reader's flags on the page edge, which the store remembers.
@@ -256,45 +257,56 @@ impl App {
         }
     }
 
-    /// Opens `path` in a new tab and shows it, returning the tab's index. A
-    /// document that already has a tab is shown there instead, since a second
-    /// copy would only split the reading position between two tabs.
+    /// Opens `path` in a new tab and shows it. A document that already has a
+    /// tab is shown there instead, since a second copy would only split the
+    /// reading position between two tabs.
     ///
     /// The document is read on its worker thread, so a long one does not
     /// freeze the window, and the tab says it is loading until the worker
     /// reports back (see [`App::receive_loads`]). A document that cannot be
     /// read then has its tab closed and the error shown.
-    pub(crate) fn open(&self, path: PathBuf) -> Option<usize> {
-        let window = self.window.upgrade()?;
-
+    pub(crate) fn open(&self, path: PathBuf) {
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if let Some(index) = self.find(&canonical) {
             self.select(index);
-            return Some(index);
+            return;
         }
 
-        let title = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-        let id = self.allocate_id();
-        let (pages, control) = render::spawn(
-            path.clone(),
-            id,
-            window.as_weak(),
-            self.load_sender.clone(),
-            self.shot_sender.clone(),
-        );
-        let bookmarks = self.stored_bookmarks(&canonical);
-        Some(self.add_tab(Tab {
-            id,
-            path: canonical,
-            title: title.into(),
+        let index = self.add_waiting_tab(canonical, tab_title(&path));
+        self.load(index, path);
+        self.select(index);
+    }
+
+    /// Adds a tab for the document at the canonical `path`, which is read
+    /// once [`App::load`] is called on it, by [`App::show`] at the latest.
+    fn add_waiting_tab(&self, path: PathBuf, title: SharedString) -> usize {
+        let bookmarks = self.stored_bookmarks(&path);
+        self.add_tab(Tab {
+            id: self.allocate_id(),
+            path,
+            title,
             viewer: None,
             outline: ModelRc::default(),
             bookmarks,
             return_page: None,
-            loading: Some(Loading { path, pages, control }),
+            loading: None,
             indexer: None,
             cataloguer: None,
-        }))
+        })
+    }
+
+    /// Starts reading the document of the tab at `index`, by the `path` it
+    /// was asked for.
+    fn load(&self, index: usize, path: PathBuf) {
+        let id = self.tabs.borrow()[index].id;
+        let (pages, control) = render::spawn(
+            path.clone(),
+            id,
+            self.window.clone(),
+            self.load_sender.clone(),
+            self.shot_sender.clone(),
+        );
+        self.tabs.borrow_mut()[index].loading = Some(Loading { path, pages, control });
     }
 
     /// The flags of the document at `path` as the store remembers them, with
@@ -420,7 +432,7 @@ impl App {
         let viewer = self.make_viewer(&window, &path, pages_pt, spawn(id));
         viewer.set_outline_pages(outline.iter().map(|item| item.page).collect());
         let bookmarks = self.store.borrow().bookmarks(&path);
-        Some(self.add_tab(Tab {
+        let index = self.add_tab(Tab {
             id,
             path,
             title,
@@ -431,7 +443,9 @@ impl App {
             loading: None,
             indexer: None,
             cataloguer: None,
-        }))
+        });
+        self.select(index);
+        Some(index)
     }
 
     /// Takes in the text every document's indexer has read since last time.
@@ -545,18 +559,13 @@ impl App {
         id
     }
 
-    /// Appends `tab` after the last one and shows it, as a browser does with a
-    /// new tab.
+    /// Appends `tab` after the last one, as a browser does with a new tab, and
+    /// returns its index.
     fn add_tab(&self, tab: Tab) -> usize {
-        let title = tab.title.clone();
-        let index = {
-            let mut tabs = self.tabs.borrow_mut();
-            tabs.push(tab);
-            tabs.len() - 1
-        };
-        self.titles.push(title);
-        self.select(index);
-        index
+        self.titles.push(tab.title.clone());
+        let mut tabs = self.tabs.borrow_mut();
+        tabs.push(tab);
+        tabs.len() - 1
     }
 
     /// Shows the tab at `index`, unless it is already shown.
@@ -567,14 +576,17 @@ impl App {
     }
 
     /// Shows the tab at `index`, handing the window over to its viewer, or
-    /// saying that its document is loading.
+    /// saying that its document is loading, which it starts to now if the tab
+    /// has been waiting to be shown.
     fn show(&self, index: usize) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let Some((viewer, outline, bookmarks, return_page, title)) =
+        let Some((waiting, viewer, outline, bookmarks, return_page, title)) =
             self.tabs.borrow().get(index).map(|tab| {
+                let waiting = tab.viewer.is_none() && tab.loading.is_none();
                 (
+                    waiting.then(|| tab.path.clone()),
                     tab.viewer.clone(),
                     tab.outline.clone(),
                     tab.bookmarks.clone(),
@@ -600,6 +612,9 @@ impl App {
         window.set_doc_title(title.clone());
         let Some(viewer) = viewer else {
             Self::clear_document(&window, &format!("Loading {title}…"));
+            if let Some(path) = waiting {
+                self.load(index, path);
+            }
             return;
         };
         viewer.activate();
@@ -623,7 +638,6 @@ impl App {
             tabs.remove(index)
         };
         self.titles.remove(index);
-        let remaining = self.tabs.borrow().len();
         // Taken now, while the viewer is still here to ask. A document that
         // never finished loading has nothing new to remember.
         if let Some(viewer) = &removed.viewer {
@@ -636,10 +650,9 @@ impl App {
                     viewer.deactivate();
                 }
                 self.active.set(None);
-                if remaining == 0 {
-                    self.show_empty();
-                } else {
-                    self.select(index.min(remaining - 1));
+                match self.neighbour(index) {
+                    Some(neighbour) => self.select(neighbour),
+                    None => self.show_empty(),
                 }
             }
             Some(active) if active > index => {
@@ -651,6 +664,12 @@ impl App {
             _ => {}
         }
         self.save();
+    }
+
+    /// The tab to show in place of the one that was at `index`: the one after
+    /// it, which is there now, or else the one before.
+    fn neighbour(&self, index: usize) -> Option<usize> {
+        Some(index.min(self.tabs.borrow().len().checked_sub(1)?))
     }
 
     /// Moves the tab at `from` to `to`, shifting the tabs between them over by
@@ -898,22 +917,28 @@ impl App {
         }
     }
 
-    /// Reopens the tabs that were open when the app last closed and shows the
-    /// one that was active. A document that has since gone is skipped.
+    /// Brings back the tabs that were open when the app last closed and shows
+    /// the one that was active. A document that has since gone is skipped,
+    /// and if it was the one shown, its neighbour is instead.
+    ///
+    /// Only the document shown is read. Reading them all would keep every
+    /// core busy at each start with books that may not be looked at, so each
+    /// other tab is read the first time it is shown.
     pub(crate) fn restore_session(&self) {
         let session = self.store.borrow().session();
         let mut active = None;
         for (index, path) in session.tabs.iter().enumerate() {
-            if !path.exists() {
+            if session.active == Some(index) {
+                active = Some(self.tabs.borrow().len());
+            }
+            let Ok(path) = std::fs::canonicalize(path) else {
                 log!("Not reopening {}, which no longer exists.", path.display());
                 continue;
-            }
-            let opened = self.open(path.clone());
-            if session.active == Some(index) {
-                active = opened;
-            }
+            };
+            let title = tab_title(&path);
+            self.add_waiting_tab(path, title);
         }
-        if let Some(active) = active {
+        if let Some(active) = active.and_then(|index| self.neighbour(index)) {
             self.select(active);
         }
     }
@@ -1172,6 +1197,11 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     window.run()?;
     app.save();
     Ok(())
+}
+
+/// What the tab of the document at `path` is called: its file name.
+fn tab_title(path: &Path) -> SharedString {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into()
 }
 
 /// A row, page or tab index from the window, which Slint passes as a signed
