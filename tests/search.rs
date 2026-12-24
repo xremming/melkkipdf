@@ -300,6 +300,57 @@ fn a_hit_far_down_a_page_is_scrolled_into_view() {
 }
 
 #[test]
+fn a_hit_beside_the_view_of_a_zoomed_page_is_scrolled_into_view() {
+    // Hits at the left and right of a page that is 1600 pixels wide in a view
+    // of 1000, and one after a page's width in a spread twice that.
+    let mut line = " ".repeat(65);
+    line.replace_range(0..4, "left");
+    line.push_str("right");
+    let h = indexed(&[vec![line.as_str()], vec![line.as_str()]]);
+    for _ in 0..20 {
+        if h.density() < 8.0 / 3.0 - 0.01 {
+            h.viewer.zoom_in();
+        }
+    }
+    let density = h.density();
+    let page_w = 600.0 * density;
+    assert!(page_w > 1500.0, "the page is only {page_w} wide");
+    // From the left edge of the view to the column's.
+    let column = |column: f32, content_x: f32| content_x + (72.0 + column * 7.0) * density;
+    let in_view = |x0: f32, x1: f32| assert!(x0 >= 0.0 && x1 <= 1000.0, "{x0} to {x1}");
+
+    // The list centres its rows, which here are as wide as its content.
+    h.viewer.search_edited("right");
+    let right = h.window.get_scroll_x();
+    in_view(column(65.0, right), column(70.0, right));
+    h.viewer.search_edited("left");
+    wait(150);
+    let left = h.window.get_scroll_x();
+    in_view(column(0.0, left), column(4.0, left));
+    // A hit in view already leaves the view as it is across.
+    h.window.set_scroll_x(-30.0);
+    h.viewer.search_step(1);
+    assert_eq!(h.window.get_scroll_x(), -30.0);
+
+    h.viewer.set_continuous(false);
+    h.viewer.search_edited("right");
+    wait(150);
+    let offset = h.window.get_paged_offset_x();
+    in_view(column(65.0, offset), column(70.0, offset));
+    h.viewer.search_edited("left");
+    wait(150);
+    assert_eq!(h.window.get_paged_offset_x(), 0.0);
+
+    // On the right page of a spread, past the left one and the gap of 4px.
+    h.viewer.set_spread(melkkipdf::Spread::Odd);
+    h.viewer.search_edited("right");
+    wait(150);
+    h.viewer.go_to_search_result(1);
+    let offset = h.window.get_paged_offset_x() + page_w + 4.0;
+    in_view(column(65.0, offset), column(70.0, offset));
+}
+
+#[test]
 fn typing_searches_at_once_then_at_most_every_interval() {
     let h = indexed(&book());
     h.viewer.search_edited("i");

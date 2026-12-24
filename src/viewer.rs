@@ -3431,15 +3431,62 @@ impl Viewer {
     /// Scrolls so the hit at `index` is in view, a third of the way down the
     /// view where there is room, with its page as the one being read.
     fn go_to_hit(&self, index: usize) {
-        let (page, top_pt) = {
+        let (page, area) = {
             let search = self.search.borrow();
             let Some(hit) = search.hits.get(index) else {
                 return;
             };
             let areas = search.index[hit.page].areas(hit.start, hit.end);
-            (hit.page, areas.first().map_or(0.0, |area| area.y))
+            (hit.page, areas.first().copied())
         };
-        self.show_point(page, top_pt);
+        self.show_point(page, area.map_or(0.0, |area| area.y));
+        if let Some(area) = area {
+            self.show_across(page, area.x, area.x + area.width);
+        }
+    }
+
+    /// Scrolls the view sideways so that the part of `page` from `left_pt` to
+    /// `right_pt` points across it is in view, in the middle where there is
+    /// room, unless it is in view already.
+    fn show_across(&self, page: usize, left_pt: f32, right_pt: f32) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let target = {
+            let inner = self.inner.borrow();
+            let (Some(&(row, is_right)), Some((view_w, _))) =
+                (inner.page_loc.get(page), inner.view)
+            else {
+                return;
+            };
+            let spec = &inner.specs[row];
+            let density = page_density(&inner, page);
+            let spacing = if spec.right.is_some() { inner.spread_spacing } else { 0.0 };
+            let page_x =
+                if is_right { inner.pages_pt[spec.left].0 * density + spacing } else { 0.0 };
+            // The list's content is as wide as a usual row, with the others
+            // centred in it, and its offset across is its own.
+            let (content_w, row_x, scroll_x) = if inner.continuous {
+                let content_w = list_content_width(&inner);
+                let row_w = row_dims(&inner.pages_pt, spec).0 * density + spacing;
+                (content_w, (content_w - row_w) / 2.0, -window.get_scroll_x())
+            } else {
+                (paged_content_size(&inner).0, 0.0, inner.paged_scroll_x)
+            };
+            let left = row_x + page_x + left_pt * density;
+            let right = row_x + page_x + right_pt * density;
+            if left >= scroll_x && right <= scroll_x + view_w {
+                return;
+            }
+            // One wider than the view starts at the view's left edge.
+            ((left + right - view_w) / 2.0).min(left).clamp(0.0, (content_w - view_w).max(0.0))
+        };
+        if self.inner.borrow().continuous {
+            window.set_scroll_x(-target);
+        } else {
+            self.inner.borrow_mut().paged_scroll_x = target;
+            self.push_paged_offsets();
+        }
     }
 
     /// Navigates to `page`, or to `top_pt` points down it, as a link asks.
