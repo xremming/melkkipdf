@@ -197,6 +197,47 @@ fn a_background_tab_keeps_only_the_pages_in_view() {
 }
 
 #[test]
+fn a_tab_left_before_its_prefetch_is_done_stops_it() {
+    let h = Harness::uniform(20, 600.0, 800.0);
+    h.viewport(1000.0, 900.0);
+    let prefetched = |requests: Vec<(i32, u64, bool)>| -> Vec<i32> {
+        requests.into_iter().filter(|&(.., prefetch)| prefetch).map(|(page, ..)| page).collect()
+    };
+    assert!(!prefetched(h.take_render_requests_full()).is_empty(), "nothing was prefetched");
+    h.deliver(0, image(800, 1000));
+
+    // Leaving calls off everything asked for so far, and asks again only for
+    // the pages on screen that have not arrived.
+    h.viewer.deactivate();
+    let requests = h.take_render_requests_full();
+    assert!(!requests.is_empty(), "the rest of the view was not asked for");
+    assert!(requests.iter().all(|&(page, _, prefetch)| !prefetch && (1..3).contains(&page)));
+
+    // One already rendered by then is not kept, unless it is on screen.
+    h.deliver(6, image(800, 1000));
+    h.deliver(1, image(800, 1000));
+    assert!(!h.page_rendered(6), "a page out of sight was kept in the background");
+    assert!(h.page_rendered(1), "a page on screen was dropped");
+}
+
+#[test]
+fn a_tab_left_before_a_resize_settles_still_renders_for_it() {
+    for continuous in [true, false] {
+        let h = Harness::uniform(20, 600.0, 800.0);
+        h.viewport(1000.0, 900.0);
+        h.viewer.set_continuous(continuous);
+        for page in 0..20 {
+            h.deliver(page, image(800, 1000));
+        }
+        let _ = h.take_render_requests();
+
+        h.viewport(1200.0, 1100.0);
+        h.viewer.deactivate();
+        assert!(h.take_render_requests().contains(&0), "the page was left at the old size");
+    }
+}
+
+#[test]
 fn a_resize_renders_only_once_it_settles() {
     let h = Harness::uniform(100, 600.0, 800.0);
     // The first viewport renders at once, since that shows the document.

@@ -319,8 +319,9 @@ pub enum WorkerMessage {
     Render(RenderRequest),
     /// Render a page, or part of one, for the clipboard.
     Screenshot(ScreenshotRequest),
-    /// Drop every cached page. Sent when the document's tab goes to the
-    /// background, so tabs nobody is looking at do not hold on to pixels.
+    /// Drop every cached page, and every page asked for so far. Sent when the
+    /// document's tab goes to the background, so tabs nobody is looking at do
+    /// not hold on to pixels, nor render pages out of sight.
     ClearCache,
 }
 
@@ -499,7 +500,7 @@ pub fn spawn(
 }
 
 /// Takes one message off the worker's channel: queues a render or a
-/// screenshot, or empties the cache.
+/// screenshot, or empties the cache and the queue of renders.
 fn accept(
     message: WorkerMessage,
     pending: &mut Vec<RenderRequest>,
@@ -509,7 +510,10 @@ fn accept(
     match message {
         WorkerMessage::Render(request) => pending.push(request),
         WorkerMessage::Screenshot(request) => shots.push_back(request),
-        WorkerMessage::ClearCache => cache.clear(),
+        WorkerMessage::ClearCache => {
+            cache.clear();
+            pending.clear();
+        }
     }
 }
 
@@ -897,13 +901,15 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use mupdf::pdf::PdfDocument;
     use mupdf::{Cookie, Size};
 
     use super::{
         AbortSlot, LruCache, MAX_RENDER_PX, Registration, RenderControl, RenderRequest,
-        SCREENSHOT_DPI, ScreenshotRequest, Shot, THUMB_HEIGHT, THUMB_WIDTH, capped_scale,
-        render_page, render_screenshot, render_thumbnail, screenshot_scale,
+        SCREENSHOT_DPI, ScreenshotRequest, Shot, THUMB_HEIGHT, THUMB_WIDTH, WorkerMessage,
+        capped_scale, render_page, render_screenshot, render_thumbnail, screenshot_scale,
     };
     use crate::search::Area;
 
@@ -967,6 +973,30 @@ mod tests {
         let control = rendering(&mut cookie, 4, 2.0);
         control.advance(2, &[(4, 2.5)]);
         assert!(aborted(&control));
+    }
+
+    #[test]
+    fn a_tab_going_to_the_background_drops_what_was_asked_for() {
+        let mut pending = Vec::new();
+        let mut shots = VecDeque::new();
+        let mut cache = LruCache::new(100);
+        let mut accept = |message| super::accept(message, &mut pending, &mut shots, &mut cache);
+        let shot = ScreenshotRequest { page: 3, shot: Shot::Page };
+        for (page, prefetch) in [(0, false), (1, true)] {
+            let request = RenderRequest { page, scale: 1.0, generation: 1, prefetch };
+            accept(WorkerMessage::Render(request));
+        }
+        accept(WorkerMessage::Screenshot(shot));
+        accept(WorkerMessage::ClearCache);
+        accept(WorkerMessage::Render(RenderRequest {
+            page: 2,
+            scale: 1.0,
+            generation: 2,
+            prefetch: false,
+        }));
+        assert_eq!(pending.iter().map(|request| request.page).collect::<Vec<_>>(), [2]);
+        // The reader is still waiting for the screenshot.
+        assert_eq!(shots, [shot]);
     }
 
     #[test]

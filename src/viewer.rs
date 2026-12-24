@@ -1051,17 +1051,25 @@ impl Viewer {
     ///
     /// A tab in the background keeps only the pages it has on screen, which
     /// are what shows first when it comes back, and its worker drops its
-    /// cache. Otherwise every open tab would hold a full budget of pixels
-    /// that nobody is looking at.
+    /// cache and whatever else it was asked for. Otherwise every open tab
+    /// would hold a full budget of pixels that nobody is looking at.
     pub fn deactivate(&self) {
         self.active.set(false);
         self.capture_cancel();
-        // Coming back replays the viewport, which renders whatever is due.
+        // The view is asked for below at the size it has now, settled or not.
         self.resize_timer.stop();
         self.inner.borrow_mut().pinch_from = None;
-        let dropped: Vec<usize> = {
+        let (dropped, due) = {
             let mut inner = self.inner.borrow_mut();
             let view = rows_in_view(&inner);
+            // Coming back asks for nothing in paged mode, so what the view
+            // still lacks is asked for now. A tab never sized yet renders
+            // once it is.
+            let due: Vec<usize> = if inner.view.is_some() && !inner.specs.is_empty() {
+                view.clone().filter(|&row| !row_rendered(&inner, row)).collect()
+            } else {
+                Vec::new()
+            };
             let dropped: Vec<usize> = inner
                 .retained
                 .keys()
@@ -1071,12 +1079,13 @@ impl Viewer {
             for page in &dropped {
                 inner.retained.remove(page);
             }
-            dropped
+            (dropped, due)
         };
         for page in dropped {
             self.clear_page_image(page);
         }
         let _ = self.sender.send(WorkerMessage::ClearCache);
+        self.dispatch(&due, &[]);
     }
 
     /// The window, while this viewer is the one it shows.
@@ -1098,7 +1107,9 @@ impl Viewer {
 
     /// Installs a freshly rendered page image into its row, evicting the
     /// images furthest from the view if that takes the viewer over its budget.
-    /// `scale` is the scale the page was asked for at.
+    /// `scale` is the scale the page was asked for at. A tab in the background
+    /// keeps only the pages it has on screen (see [`Viewer::deactivate`]), so
+    /// a render already done when it was left is dropped if it is of another.
     ///
     /// Borrows of `inner` are kept to short scopes: the model updates and the
     /// self-calls below (which borrow `inner` themselves) must not run while a
@@ -1110,6 +1121,9 @@ impl Viewer {
             let Some(&(row_index, is_right)) = inner.page_loc.get(index) else {
                 return;
             };
+            if !self.active.get() && !rows_in_view(&inner).contains(&row_index) {
+                return;
+            }
             let (width_pt, height_pt) = inner.pages_pt[index];
             let is_current_paged = !inner.continuous && row_index == inner.current_row;
 
@@ -3439,6 +3453,29 @@ mod tests {
         }
         viewer.nav_page(1);
         viewer.on_page_rendered(2, 1.0, image);
+    }
+
+    /// Emptying the cache also drops what the worker was asked for, so the
+    /// pages still wanted have to be asked for after it.
+    #[test]
+    fn leaving_a_tab_empties_the_cache_before_asking_for_the_view() {
+        let window = window();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let viewer = Viewer::new(
+            &window,
+            vec![(600.0, 800.0); 10],
+            1.0,
+            workers(&window, sender),
+            &super::ViewSettings::default(),
+            super::ImageFilters::default(),
+        );
+        viewer.activate();
+        viewer.set_viewport(1000.0, 900.0);
+        while receiver.try_recv().is_ok() {}
+
+        viewer.deactivate();
+        assert!(matches!(receiver.try_recv(), Ok(WorkerMessage::ClearCache)));
+        assert!(matches!(receiver.try_recv(), Ok(WorkerMessage::Render(_))));
     }
 
     /// go_to_page parses, clamps, and reports the resulting page.
