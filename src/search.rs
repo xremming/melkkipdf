@@ -658,11 +658,26 @@ fn read_page(document: &Document, index: i32) -> Result<PageText, mupdf::Error> 
 }
 
 /// Pages a document's indexer has read: `pages` are the pages from
-/// `first_page` on.
+/// `first_page` on. The last message says the indexer has `ended`, whether
+/// or not it got to every page.
 pub struct Indexed {
     pub doc: i32,
     pub first_page: usize,
     pub pages: Vec<PageText>,
+    pub ended: bool,
+}
+
+/// Calls its function when dropped. A worker holds one for as long as it
+/// runs, so the viewer hears that it has ended whichever way it does: at the
+/// last page, on a file that has gone since the document was opened, or by
+/// panicking on a page. Without that the viewer would wait for ever for the
+/// pages that never came.
+pub struct AtEnd<F: FnMut()>(pub F);
+
+impl<F: FnMut()> Drop for AtEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// Keeps a document's indexer running. Dropping it, as closing the tab does,
@@ -680,7 +695,8 @@ impl Drop for IndexHandle {
 /// Starts reading the text of every page of the document at `path` on a
 /// thread of its own, sending the pages to `sender` in batches and calling
 /// the window's `text-indexed` callback after each, tagged with `doc`. A page
-/// whose text cannot be read counts as having none.
+/// whose text cannot be read counts as having none. The file may have gone or
+/// changed since its page worker opened it, so the pages can stop short.
 pub fn spawn_indexer(
     path: PathBuf,
     doc: i32,
@@ -690,6 +706,10 @@ pub fn spawn_indexer(
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     thread::spawn(move || {
+        let _end = AtEnd(|| {
+            let _ = sender.send(Indexed { doc, first_page: 0, pages: Vec::new(), ended: true });
+            let _ = window.upgrade_in_event_loop(|window| window.invoke_text_indexed());
+        });
         let document = match Document::open(path.as_path()) {
             Ok(document) => document,
             Err(err) => {
@@ -712,7 +732,7 @@ pub fn spawn_indexer(
             if last_sent.elapsed() >= INDEX_BATCH || index + 1 == count {
                 let pages = std::mem::take(&mut batch);
                 let sent = pages.len();
-                if sender.send(Indexed { doc, first_page, pages }).is_err() {
+                if sender.send(Indexed { doc, first_page, pages, ended: false }).is_err() {
                     return;
                 }
                 let _ = window.upgrade_in_event_loop(|window| window.invoke_text_indexed());

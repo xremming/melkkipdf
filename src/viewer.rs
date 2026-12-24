@@ -718,6 +718,9 @@ impl Heading {
 struct ImageState {
     /// Each page's images, for the pages catalogued so far.
     catalogue: Vec<Vec<ImageSpot>>,
+    /// How many pages at the end the cataloguer never got to, which are in
+    /// `catalogue` as having no images.
+    unread: usize,
     /// The previews rendered, by page and ordinal, which outlive the list
     /// being built again.
     previews: HashMap<(usize, usize), Image>,
@@ -750,6 +753,16 @@ pub(crate) fn headings_for(pages: &[i32], shown: &[i32]) -> Vec<usize> {
         .and_then(|nearest| pages.iter().rposition(|&heading| heading == nearest))
         .into_iter()
         .collect()
+}
+
+/// What the sidebar says when `unread` of the document's `pages` could not be
+/// read for its `kind` of content, such as its text.
+fn unreadable(kind: &str, unread: usize, pages: usize) -> String {
+    if unread < pages {
+        format!("The {kind} of {unread} of {pages} pages could not be read.")
+    } else {
+        format!("The {kind} of this document could not be read.")
+    }
 }
 
 /// The page being read when `spec` is the row being read: the page last asked
@@ -795,6 +808,9 @@ impl SearchMode {
 struct SearchState {
     /// Each page's text, from the first page on, as far as it is indexed.
     index: Vec<PageText>,
+    /// How many pages at the end the indexer never got to, which are in
+    /// `index` as having no text.
+    unread: usize,
     mode: SearchMode,
     /// Each page's vector, from the first page on, as far as the vectorizer
     /// has made them. Made only once the reader searches by meaning, and
@@ -2235,6 +2251,29 @@ impl Viewer {
         self.publish_images();
     }
 
+    /// The document's indexer has ended. The pages it never got to, because
+    /// the file has gone or is shorter now, count as having no text, so the
+    /// search does not wait for them.
+    pub(crate) fn on_indexer_ended(&self) {
+        let read = self.search.borrow().index.len();
+        let unread = self.page_count().saturating_sub(read);
+        if unread > 0 {
+            self.search.borrow_mut().unread = unread;
+            self.on_text_indexed(read, (0..unread).map(|_| PageText::default()).collect());
+        }
+    }
+
+    /// The document's cataloguer has ended. The pages it never got to count
+    /// as having no images, as [`Viewer::on_indexer_ended`] has it for text.
+    pub(crate) fn on_cataloguer_ended(&self) {
+        let read = self.images.borrow().catalogue.len();
+        let unread = self.page_count().saturating_sub(read);
+        if unread > 0 {
+            self.images.borrow_mut().unread = unread;
+            self.on_catalogued(read, vec![Vec::new(); unread]);
+        }
+    }
+
     /// Whether every page's images have been catalogued.
     pub fn images_catalogued(&self) -> bool {
         self.images.borrow().catalogue.len() >= self.inner.borrow().pages_pt.len()
@@ -2349,6 +2388,8 @@ impl Viewer {
             format!("Finding images, {read} of {total} pages.")
         } else if self.image_rows.row_count() == 0 && images.small > 0 {
             format!("No images, apart from {} small ones.", images.small)
+        } else if self.image_rows.row_count() == 0 && images.unread > 0 {
+            unreadable("images", images.unread, total)
         } else if self.image_rows.row_count() == 0 {
             "No images.".to_string()
         } else {
@@ -2823,12 +2864,18 @@ impl Viewer {
         let indexing = indexed < pages;
         let so_far = if indexing { " so far" } else { "" };
         let status = if !indexing && search.index.iter().all(PageText::is_empty) {
-            "This document has no searchable text.".to_string()
+            if search.unread > 0 {
+                unreadable("text", search.unread, pages)
+            } else {
+                "This document has no searchable text.".to_string()
+            }
         } else if search.mode == SearchMode::Meaning {
             self.meaning_status(&search, pages)
         } else if search.query.trim().is_empty() {
             if indexing {
                 format!("Indexing for search, {indexed} of {pages} pages.")
+            } else if search.unread > 0 {
+                unreadable("text", search.unread, pages)
             } else {
                 String::new()
             }

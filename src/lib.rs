@@ -444,8 +444,13 @@ impl App {
     /// Hands pages an indexer has read to its document's viewer. A tab closed
     /// since has nothing to take them.
     pub(crate) fn take_indexed(&self, indexed: Indexed) {
-        let Indexed { doc, first_page, pages } = indexed;
-        self.with_document(doc, |viewer| viewer.on_text_indexed(first_page, pages));
+        let Indexed { doc, first_page, pages, ended } = indexed;
+        self.with_document(doc, |viewer| {
+            viewer.on_text_indexed(first_page, pages);
+            if ended {
+                viewer.on_indexer_ended();
+            }
+        });
     }
 
     /// Takes in the images every document's cataloguer has read since last
@@ -458,8 +463,13 @@ impl App {
 
     /// Hands pages a cataloguer has read to its document's viewer.
     pub(crate) fn take_catalogued(&self, catalogued: Catalogued) {
-        let Catalogued { doc, first_page, pages } = catalogued;
-        self.with_document(doc, |viewer| viewer.on_catalogued(first_page, pages));
+        let Catalogued { doc, first_page, pages, ended } = catalogued;
+        self.with_document(doc, |viewer| {
+            viewer.on_catalogued(first_page, pages);
+            if ended {
+                viewer.on_cataloguer_ended();
+            }
+        });
     }
 
     /// Sets which images every document's list leaves out and gathers,

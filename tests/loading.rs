@@ -262,3 +262,39 @@ fn a_document_that_needs_a_password_is_refused_and_says_so() {
     t.viewer(0).search_edited("secret");
     assert!(!t.window.get_search_status().contains("No matches"));
 }
+
+/// Opens a document of `pages` pages of text, does `meanwhile` to its file
+/// between its page worker and its other workers reading it, and waits for
+/// those to end.
+fn read_with(name: &str, pages: usize, meanwhile: impl Fn(&Path)) -> Tabs {
+    let directory = Scratch::new(name);
+    let a = directory.join("a.pdf");
+    write_text_pdf(&a, &vec![&["needle"][..]; pages]);
+
+    let t = Tabs::new();
+    t.start_opening(&a);
+    t.finish_loading_after(|| meanwhile(&a));
+    t.finish_indexing();
+    t.finish_cataloguing();
+    t
+}
+
+#[test]
+fn a_file_gone_before_it_is_indexed_is_said_to_be_unreadable() {
+    let t = read_with("vanished", 3, |path| std::fs::remove_file(path).unwrap());
+    assert_eq!(t.window.get_page_count(), 3);
+    assert_eq!(t.window.get_search_status(), "The text of this document could not be read.");
+    assert_eq!(t.window.get_image_status(), "The images of this document could not be read.");
+    assert!(t.window.get_images_ready());
+}
+
+#[test]
+fn a_file_shortened_before_it_is_indexed_is_read_as_far_as_it_goes() {
+    let t = read_with("shortened", 5, |path| write_text_pdf(path, &[&["needle"], &["needle"]]));
+    assert_eq!(t.window.get_page_count(), 5);
+    assert_eq!(t.window.get_search_status(), "The text of 3 of 5 pages could not be read.");
+    assert_eq!(t.window.get_image_status(), "The images of 3 of 5 pages could not be read.");
+
+    t.viewer(0).search_edited("needle");
+    assert_eq!(t.window.get_search_status(), "2 matches.");
+}

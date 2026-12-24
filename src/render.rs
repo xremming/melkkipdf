@@ -730,6 +730,15 @@ pub fn spawn_thumbnails(path: PathBuf, doc: i32, window: Weak<MainWindow>) -> Se
             Ok(document) => document,
             Err(err) => {
                 log!("Failed to open {name} for thumbnails: {err}.");
+                // The sidebar shows each thumbnail as on its way until it is
+                // told otherwise.
+                while let Ok(request) = receiver.recv() {
+                    if let ThumbRequest::Page(page) = request {
+                        let _ = window.upgrade_in_event_loop(move |window| {
+                            window.invoke_thumbnail_failed(doc, page);
+                        });
+                    }
+                }
                 return;
             }
         };

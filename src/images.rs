@@ -25,7 +25,7 @@ use slint::Weak;
 
 use crate::MainWindow;
 use crate::render::page_count;
-use crate::search::Area;
+use crate::search::{Area, AtEnd};
 
 /// An image embedded in the document and drawn on a page: where it is
 /// drawn, how many pixels it has of its own, which is what copying it
@@ -221,11 +221,13 @@ pub fn draw(image: &Image, width: f32, height: f32) -> Result<Pixmap, Error> {
 const CATALOGUE_BATCH: Duration = Duration::from_millis(100);
 
 /// Pages a document's cataloguer has read: the images of each of the pages
-/// from `first_page` on.
+/// from `first_page` on. The last message says the cataloguer has `ended`,
+/// whether or not it got to every page.
 pub struct Catalogued {
     pub doc: i32,
     pub first_page: usize,
     pub pages: Vec<Vec<ImageSpot>>,
+    pub ended: bool,
 }
 
 /// Keeps a document's cataloguer running. Dropping it, as closing the tab
@@ -254,6 +256,10 @@ pub fn spawn_cataloguer(
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     thread::spawn(move || {
+        let _end = AtEnd(|| {
+            let _ = sender.send(Catalogued { doc, first_page: 0, pages: Vec::new(), ended: true });
+            let _ = window.upgrade_in_event_loop(|window| window.invoke_images_catalogued());
+        });
         let document = match Document::open(path.as_path()) {
             Ok(document) => document,
             Err(err) => {
@@ -281,7 +287,7 @@ pub fn spawn_cataloguer(
             if last_sent.elapsed() >= CATALOGUE_BATCH || index + 1 == count {
                 let pages = std::mem::take(&mut batch);
                 let sent = pages.len();
-                if sender.send(Catalogued { doc, first_page, pages }).is_err() {
+                if sender.send(Catalogued { doc, first_page, pages, ended: false }).is_err() {
                     return;
                 }
                 let _ = window.upgrade_in_event_loop(|window| window.invoke_images_catalogued());

@@ -545,6 +545,13 @@ impl Tabs {
     /// Waits for every document still loading to be read, and takes each in
     /// as the event loop would once its worker reports back.
     pub fn finish_loading(&self) {
+        self.finish_loading_after(|| {});
+    }
+
+    /// Like [`Tabs::finish_loading`], calling `meanwhile` once a document has
+    /// been read and before it is taken in, which is when its other workers
+    /// open the file.
+    pub fn finish_loading_after(&self, meanwhile: impl Fn()) {
         let loading = || self.app.tabs.borrow().iter().any(|tab| tab.loading.is_some());
         while loading() {
             let loaded = self
@@ -552,6 +559,7 @@ impl Tabs {
                 .loads
                 .recv_timeout(Duration::from_secs(30))
                 .expect("a document took too long to load");
+            meanwhile();
             self.app.finish_load(loaded);
         }
     }
