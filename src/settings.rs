@@ -42,6 +42,10 @@ struct StateFile {
     /// document.
     #[serde(default)]
     image_filters: ImageFilters,
+    /// The documents being read when the file was written. One still listed
+    /// when the viewer starts took it down, or was cut short by whatever did.
+    #[serde(default, with = "stored_paths")]
+    reading: Vec<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -194,6 +198,9 @@ pub struct Store {
     documents: HashMap<PathBuf, DocumentEntry>,
     session: Session,
     image_filters: ImageFilters,
+    /// The documents being read here, and those that were when the last run
+    /// crashed and have not been read to the end since.
+    reading: Vec<PathBuf>,
     /// Whether the tabs to reopen are this viewer's to write.
     keeps_session: bool,
     changes: Changes,
@@ -206,6 +213,8 @@ struct Changes {
     documents: HashMap<PathBuf, DocumentChanges>,
     session: bool,
     image_filters: bool,
+    /// The documents that started or stopped being read, and which.
+    reading: HashMap<PathBuf, bool>,
 }
 
 #[derive(Default)]
@@ -217,7 +226,7 @@ struct DocumentChanges {
 
 impl Changes {
     fn is_empty(&self) -> bool {
-        self.documents.is_empty() && !self.session && !self.image_filters
+        self.documents.is_empty() && !self.session && !self.image_filters && self.reading.is_empty()
     }
 
     fn document(&mut self, path: &Path) -> &mut DocumentChanges {
@@ -250,6 +259,7 @@ impl Store {
             documents: HashMap::new(),
             session: Session::default(),
             image_filters: ImageFilters::default(),
+            reading: Vec::new(),
             keeps_session: true,
             changes: Changes::default(),
         }
@@ -270,6 +280,7 @@ impl Store {
                 store.documents = by_path(state.documents);
                 store.session = state.session;
                 store.image_filters = state.image_filters;
+                store.reading = state.reading;
                 return store;
             }
             Ok(Contents::Garbled(reason)) => match move_aside(&file, &reason) {
@@ -406,9 +417,45 @@ impl Store {
     }
 
     /// Leaves the tabs to reopen to another viewer already running, so the
-    /// ones open here are never written.
+    /// ones open here are never written. What that viewer is reading has not
+    /// crashed anything either, so its notes of it are not for this one.
     pub fn leave_session(&mut self) {
         self.keeps_session = false;
+        self.reading.clear();
+    }
+
+    /// Whether the document at `path` is being read here, or was when the
+    /// viewer last crashed.
+    pub fn is_reading(&self, path: &Path) -> bool {
+        self.reading.iter().any(|reading| reading == path)
+    }
+
+    /// Notes that the document at `path` is being read. The note only helps
+    /// once [`Store::save`] has written it, before the reading starts.
+    pub fn start_reading(&mut self, path: &Path) {
+        if !self.is_reading(path) {
+            self.reading.push(path.to_path_buf());
+            self.changes.reading.insert(path.to_path_buf(), true);
+        }
+    }
+
+    /// Notes that the document at `path` has been read to the end, or no
+    /// longer is being read, and returns whether it was until now.
+    pub fn finish_reading(&mut self, path: &Path) -> bool {
+        let finished = self.is_reading(path);
+        if finished {
+            self.reading.retain(|reading| reading != path);
+            self.changes.reading.insert(path.to_path_buf(), false);
+        }
+        finished
+    }
+
+    /// Notes that no document is being read, as the viewer is closing
+    /// properly.
+    pub fn finish_reading_all(&mut self) {
+        for path in std::mem::take(&mut self.reading) {
+            self.changes.reading.insert(path, false);
+        }
     }
 
     pub fn image_filters(&self) -> ImageFilters {
@@ -458,6 +505,11 @@ impl Store {
         let mut documents = by_path(stored.documents);
         self.merge_into(&mut documents);
         let session = if self.changes.session { self.session.clone() } else { stored.session };
+        let mut reading = stored.reading;
+        reading.retain(|path| !self.changes.reading.contains_key(path));
+        reading.extend(
+            self.reading.iter().filter(|path| self.changes.reading.contains_key(*path)).cloned(),
+        );
         forget_oldest(&mut documents, self.session.tabs.iter().chain(&session.tabs));
         let mut entries: Vec<DocumentEntry> = documents.values().cloned().collect();
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -470,6 +522,7 @@ impl Store {
             } else {
                 stored.image_filters
             },
+            reading,
         };
         replace(&file, &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?)?;
 
@@ -491,6 +544,7 @@ impl Store {
             documents: self.documents.values().cloned().collect(),
             session: if self.keeps_session { self.session.clone() } else { Session::default() },
             image_filters: self.image_filters,
+            reading: self.reading.clone(),
         }
     }
 
@@ -966,10 +1020,12 @@ mod tests {
         store.update(&raw, custom());
         store.toggle_bookmark(&plain, 3);
         store.set_session(session.clone());
+        store.start_reading(&raw);
         store.save().unwrap();
 
         let loaded = Store::load(file.clone());
         assert_eq!(loaded.session(), session);
+        assert!(loaded.is_reading(&raw));
         assert_eq!(loaded.document(&raw), Some(custom()));
         assert_eq!(pages(&loaded, &plain), [3]);
 
@@ -1145,6 +1201,51 @@ mod tests {
         replace(&file, b"new").unwrap();
         assert_eq!(names(), ["documents.json"]);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+    }
+
+    #[test]
+    fn documents_being_read_are_remembered_until_they_have_been() {
+        let directory = scratch("reading");
+        let file = directory.join("documents.json");
+        let (a, b) = (Path::new("/docs/a.pdf"), Path::new("/docs/b.pdf"));
+        let mut store = Store::load(file.clone());
+        store.start_reading(a);
+        store.start_reading(b);
+        assert!(store.finish_reading(b));
+        assert!(!store.finish_reading(b));
+        store.save().unwrap();
+
+        let mut loaded = Store::load(file.clone());
+        assert!(loaded.is_reading(a));
+        assert!(!loaded.is_reading(b));
+        loaded.finish_reading_all();
+        loaded.save().unwrap();
+        assert!(!Store::load(file).is_reading(a));
+    }
+
+    #[test]
+    fn viewers_at_once_keep_apart_what_they_are_reading() {
+        let directory = scratch("reading-two");
+        let file = directory.join("documents.json");
+        let (a, b) = (Path::new("/docs/a.pdf"), Path::new("/docs/b.pdf"));
+        let mut first = Store::load(file.clone());
+        first.start_reading(a);
+        first.save().unwrap();
+
+        // The first is alive and reading, so to the second nothing crashed.
+        let mut second = Store::load(file.clone());
+        second.leave_session();
+        assert!(!second.is_reading(a));
+        second.start_reading(b);
+        second.save().unwrap();
+        let loaded = Store::load(file.clone());
+        assert!(loaded.is_reading(a) && loaded.is_reading(b));
+
+        // One closing properly says nothing of what the other is reading.
+        second.finish_reading_all();
+        second.save().unwrap();
+        let loaded = Store::load(file);
+        assert!(loaded.is_reading(a) && !loaded.is_reading(b));
     }
 
     #[test]

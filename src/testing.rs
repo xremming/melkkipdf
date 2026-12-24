@@ -686,9 +686,15 @@ impl Tabs {
         self.app.take_screenshot(shot);
     }
 
-    /// Writes out what the app remembers, as it does when a tab closes, the
-    /// autosave timer fires or the window closes.
+    /// Writes out what the app remembers, as it does when the window closes.
+    /// Dropping the harness without it is how a run that crashed ends.
     pub fn save(&self) {
+        self.app.quit();
+    }
+
+    /// Writes out what the app remembers, as it does while it runs, when a
+    /// tab closes or the autosave timer fires.
+    pub fn autosave(&self) {
         self.app.save();
     }
 

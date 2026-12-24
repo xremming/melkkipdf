@@ -1117,6 +1117,9 @@ export component MainWindow inherits Window {
     // Open a new PDF in a new tab (prompts for a file with a native picker).
     callback open-document();
     callback select-tab(int);
+    // Shows the next (1) or previous (-1) tab, round from one end to the
+    // other.
+    callback cycle-tabs(int);
     callback close-tab(int);
     // Moves the tab at the first index to the second, shifting the ones
     // between over by one.
@@ -1356,13 +1359,7 @@ export component MainWindow inherits Window {
                 ? event.modifiers.meta
                 : event.modifiers.control;
             if (cycle-modifier && (event.text == Key.Tab || event.text == Key.Backtab)) {
-                if (root.tabs.length > 1) {
-                    if (event.modifiers.shift || event.text == Key.Backtab) {
-                        root.select-tab(Math.mod(root.active-tab + root.tabs.length - 1, root.tabs.length));
-                    } else {
-                        root.select-tab(Math.mod(root.active-tab + 1, root.tabs.length));
-                    }
-                }
+                root.cycle-tabs(event.modifiers.shift || event.text == Key.Backtab ? -1 : 1);
                 return accept;
             }
             // The rest are single keys, laid out as in Vim and zathura so

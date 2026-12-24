@@ -297,8 +297,19 @@ impl App {
 
     /// Starts reading the document of the tab at `index`, by the `path` it
     /// was asked for.
+    ///
+    /// The settings on disk say so before any of it is read, until all of it
+    /// has been (see [`App::note_read`]). MuPDF is C, and a broken document
+    /// can take the whole process down, which nothing here gets to handle.
+    /// The next start then knows not to go straight back to it.
     fn load(&self, index: usize, path: PathBuf) {
-        let id = self.tabs.borrow()[index].id;
+        let (id, canonical) = {
+            let tab = &self.tabs.borrow()[index];
+            (tab.id, tab.path.clone())
+        };
+        let notice = self.crash_notice();
+        self.store.borrow_mut().start_reading(&canonical);
+        self.save();
         let (pages, control) = render::spawn(
             path.clone(),
             id,
@@ -307,6 +318,35 @@ impl App {
             self.shot_sender.clone(),
         );
         self.tabs.borrow_mut()[index].loading = Some(Loading { path, pages, control });
+        // The notice that it was not opened may still be up, as when it was
+        // asked for on the command line.
+        if let Some((window, notice)) = self.window.upgrade().zip(notice)
+            && window.get_notice() == notice
+        {
+            window.set_notice(self.crash_notice().unwrap_or_default().into());
+        }
+    }
+
+    /// Notes that the document `doc` has been read, once its indexer and its
+    /// cataloguer have both been through every page. The settings are only
+    /// written then, rather than along the way.
+    fn note_read(&self, doc: i32) {
+        let path = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == doc)
+            .filter(|tab| {
+                tab.viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.text_indexed() && viewer.images_catalogued())
+            })
+            .map(|tab| tab.path.clone());
+        if let Some(path) = path
+            && self.store.borrow_mut().finish_reading(&path)
+        {
+            self.save();
+        }
     }
 
     /// The flags of the document at `path` as the store remembers them, with
@@ -465,6 +505,7 @@ impl App {
                 viewer.on_indexer_ended();
             }
         });
+        self.note_read(doc);
     }
 
     /// Takes in the images every document's cataloguer has read since last
@@ -484,6 +525,7 @@ impl App {
                 viewer.on_cataloguer_ended();
             }
         });
+        self.note_read(doc);
     }
 
     /// Sets which images every document's list leaves out and gathers,
@@ -638,6 +680,7 @@ impl App {
             tabs.remove(index)
         };
         self.titles.remove(index);
+        self.store.borrow_mut().finish_reading(&removed.path);
         // Taken now, while the viewer is still here to ask. A document that
         // never finished loading has nothing new to remember.
         if let Some(viewer) = &removed.viewer {
@@ -669,7 +712,54 @@ impl App {
     /// The tab to show in place of the one that was at `index`: the one after
     /// it, which is there now, or else the one before.
     fn neighbour(&self, index: usize) -> Option<usize> {
-        Some(index.min(self.tabs.borrow().len().checked_sub(1)?))
+        let tabs = self.tabs.borrow();
+        let safe = |&at: &usize| !self.left_unread(&tabs[at]);
+        (index..tabs.len()).find(safe).or_else(|| (0..index.min(tabs.len())).rev().find(safe))
+    }
+
+    /// Shows the next (`dir > 0`) or previous tab, round from one end to the
+    /// other.
+    pub(crate) fn cycle(&self, dir: i32) {
+        let next = {
+            let tabs = self.tabs.borrow();
+            let count = tabs.len();
+            // With no tab shown, the next is the first and the previous the
+            // last.
+            let from = self.active.get().unwrap_or(if dir < 0 { 0 } else { count.max(1) - 1 });
+            (1..=count)
+                .map(|step| (from + if dir < 0 { count - step } else { step }) % count)
+                .find(|&at| !self.left_unread(&tabs[at]))
+        };
+        if let Some(next) = next {
+            self.select(next);
+        }
+    }
+
+    /// Whether `tab` is left unread because the viewer crashed on its document.
+    /// Whatever goes from tab to tab passes it over, since showing it would
+    /// read it, which is for the reader to ask for.
+    fn left_unread(&self, tab: &Tab) -> bool {
+        tab.viewer.is_none() && tab.loading.is_none() && self.store.borrow().is_reading(&tab.path)
+    }
+
+    /// What the reader is told about the tabs left unread, if there are any.
+    fn crash_notice(&self) -> Option<String> {
+        let tabs = self.tabs.borrow();
+        let unread: Vec<&str> =
+            tabs.iter().filter(|tab| self.left_unread(tab)).map(|tab| tab.title.as_str()).collect();
+        let (last, others) = unread.split_last()?;
+        Some(if others.is_empty() {
+            format!(
+                "MelkkiPDF closed unexpectedly while reading {last}, so it was not opened again. \
+                 Select its tab to try once more."
+            )
+        } else {
+            format!(
+                "MelkkiPDF closed unexpectedly while reading {} and {last}, so they were not \
+                 opened again. Select a tab to try once more.",
+                others.join(", ")
+            )
+        })
     }
 
     /// Moves the tab at `from` to `to`, shifting the tabs between them over by
@@ -917,13 +1007,22 @@ impl App {
         }
     }
 
+    /// Writes out what is remembered as the app closes. Whatever was still
+    /// being read did not crash it.
+    pub(crate) fn quit(&self) {
+        self.store.borrow_mut().finish_reading_all();
+        self.save();
+    }
+
     /// Brings back the tabs that were open when the app last closed and shows
     /// the one that was active. A document that has since gone is skipped,
     /// and if it was the one shown, its neighbour is instead.
     ///
     /// Only the document shown is read. Reading them all would keep every
     /// core busy at each start with books that may not be looked at, so each
-    /// other tab is read the first time it is shown.
+    /// other tab is read the first time it is shown. A document that was being
+    /// read when the app crashed is not the one shown, or the app might never
+    /// start again, and the reader is told why.
     pub(crate) fn restore_session(&self) {
         let session = self.store.borrow().session();
         let mut active = None;
@@ -940,6 +1039,9 @@ impl App {
         }
         if let Some(active) = active.and_then(|index| self.neighbour(index)) {
             self.select(active);
+        }
+        if let Some(notice) = self.crash_notice() {
+            self.notify(&notice);
         }
     }
 
@@ -1194,9 +1296,10 @@ pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
         }
     });
 
-    window.run()?;
-    app.save();
-    Ok(())
+    let closed = window.run();
+    // Losing the display ends the loop with an error, but is no crash either.
+    app.quit();
+    Ok(closed?)
 }
 
 /// What the tab of the document at `path` is called: its file name.
@@ -1368,6 +1471,10 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<App>) {
                 app.select(tab);
             }
         }
+    });
+    window.on_cycle_tabs({
+        let app = app.clone();
+        move |dir| app.cycle(dir)
     });
     window.on_close_tab({
         let app = app.clone();
