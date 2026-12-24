@@ -108,6 +108,66 @@ fn an_outline_entry_without_a_title_does_not_crash() {
     assert_eq!(outline(&t), [("".into(), 0, 0), ("Two".into(), 1, 0)]);
 }
 
+/// MuPDF gives up on the whole outline over any one of these.
+#[test]
+fn an_outline_keeps_its_good_entries_beside_the_bad_ones() {
+    let directory = Scratch::new("bad-destinations");
+    let path = directory.join("a.pdf");
+    write_outlined_pdf(
+        &path,
+        &[
+            "/Title (One) /Next 7 0 R /First 10 0 R /Dest [3 0 R /Fit]",
+            "/Title (Past the end) /Next 8 0 R /Dest [2 /Fit]",
+            "/Title (Action) /Next 9 0 R /A << /S /GoTo /D [99 /Fit] >>",
+            "/Title <FEFF0054007700F6> /Dest [1 /Fit]",
+            "/Title (Within one) /Next 11 0 R /Dest [-1 /Fit]",
+            "/Title (Also within) /A << /S /GoTo /D [4 0 R /Fit] >>",
+        ],
+    );
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    let entry = |title: &str, page, depth| (title.into(), page, depth);
+    assert_eq!(
+        outline(&t),
+        [
+            entry("One", 0, 0),
+            entry("Within one", -1, 1),
+            entry("Also within", 1, 1),
+            entry("Past the end", -1, 0),
+            entry("Action", -1, 0),
+            entry("Tw\u{f6}", 1, 0),
+        ]
+    );
+}
+
+#[test]
+fn an_outline_keeps_its_good_entries_beside_a_bad_name_and_a_bad_page() {
+    let directory = Scratch::new("bad-names");
+    let path = directory.join("a.pdf");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R \
+         /Dests << /good [3 0 R /Fit] /bad [7 /Fit] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        // A page that cannot be read, being its own parent.
+        "<< /Type /Page /Parent 4 0 R >>",
+        "<< /Type /Outlines /First 6 0 R >>",
+        "<< /Title (Good) /Next 7 0 R /Dest /good >>",
+        "<< /Title (Bad) /Next 8 0 R /Dest /bad >>",
+        "<< /Title (Good text) /Next 9 0 R /Dest (good) >>",
+        "<< /Title (Bad text) /Next 10 0 R /Dest (bad) >>",
+        "<< /Title (Bad page) /Next 11 0 R /Dest [4 0 R /XYZ 0 0 0] >>",
+        "<< /Title (Elsewhere) /A << /S /GoToR /F (b.pdf) /D [99 /Fit] >> >>",
+    ];
+    write_raw_pdf(&path, &objects.map(String::from));
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    let pages: Vec<i32> = outline(&t).iter().map(|entry| entry.1).collect();
+    assert_eq!(pages, [0, -1, 0, -1, -1, -1]);
+}
+
 /// A tool that removes pages carelessly leaves the old count behind.
 #[test]
 fn a_document_claiming_more_pages_than_it_has_opens_with_those_it_has() {

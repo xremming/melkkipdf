@@ -13,7 +13,8 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use mupdf::{Colorspace, Cookie, Device, Document, Error, Matrix, Page, Pixmap, Rect};
+use mupdf::pdf::{PdfDocument, PdfObject};
+use mupdf::{Colorspace, Cookie, Device, Document, Error, Matrix, Outline, Page, Pixmap, Rect};
 use slint::{Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, Weak};
 
 use crate::MainWindow;
@@ -145,7 +146,8 @@ pub struct DocumentInfo {
     /// one before it.
     pub pages_pt: Vec<(f32, f32)>,
     /// The outline (bookmarks) as `(title, 0-based page, depth)`, depth-first.
-    /// Empty when the document has none, or it cannot be read.
+    /// An entry that leads nowhere has the page -1. Empty when the document
+    /// has none, or it cannot be read.
     pub outline: Vec<(String, i32, i32)>,
     /// Every page's links (see [`crate::links`]), in page order.
     pub links: Vec<Vec<PageLink>>,
@@ -166,7 +168,7 @@ fn open(path: &str) -> Result<(Document, DocumentInfo), String> {
     if document.needs_password().map_err(|err| err.to_string())? {
         return Err("it needs a password".into());
     }
-    let info = read_info(&document).map_err(|err| err.to_string())?;
+    let info = read_info(&document, &display_name(path)).map_err(|err| err.to_string())?;
     Ok((document, info))
 }
 
@@ -186,8 +188,8 @@ pub fn page_count(document: &Document) -> Result<i32, Error> {
 /// Reads what the viewer needs to lay out and navigate `document`. Loading
 /// every page takes a while for a long document, which is why it happens on
 /// the worker rather than on the UI thread.
-fn read_info(document: &Document) -> Result<DocumentInfo, Error> {
-    fn flatten(outlines: &[mupdf::Outline], depth: i32, out: &mut Vec<(String, i32, i32)>) {
+fn read_info(document: &Document, name: &str) -> Result<DocumentInfo, Error> {
+    fn flatten(outlines: &[Outline], depth: i32, out: &mut Vec<(String, i32, i32)>) {
         for outline in outlines {
             let page = outline.dest.as_ref().map_or(-1, |dest| dest.loc.page_number as i32);
             out.push((outline.title.clone(), page, depth));
@@ -220,10 +222,84 @@ fn read_info(document: &Document) -> Result<DocumentInfo, Error> {
         return Err(err);
     }
     let mut outline = Vec::new();
-    if let Ok(outlines) = document.outlines() {
-        flatten(&outlines, 0, &mut outline);
+    match read_outline(document) {
+        Ok(outlines) => flatten(&outlines, 0, &mut outline),
+        Err(err) => eprintln!("Failed to read the outline of {name}: {err}."),
     }
     Ok(DocumentInfo { pages_pt, outline, links })
+}
+
+/// The outline of `document`. MuPDF gives up on all of it over a single
+/// destination it cannot resolve, such as a page number past the end, so then
+/// it is read again without those, whose entries lead nowhere.
+fn read_outline(document: &Document) -> Result<Vec<Outline>, Error> {
+    document.outlines().or_else(|err| {
+        let Ok(pdf) = PdfDocument::try_from(document.clone()) else {
+            return Err(err);
+        };
+        drop_bad_destinations(&pdf)?;
+        document.outlines()
+    })
+}
+
+/// Removes every outline destination that cannot be resolved, from the
+/// document in memory alone.
+fn drop_bad_destinations(pdf: &PdfDocument) -> Result<(), Error> {
+    let Some(outline) = pdf.catalog()?.get_dict("Outlines")? else {
+        return Ok(());
+    };
+    let mut entries = Vec::from_iter(outline.get_dict("First")?);
+    // Nothing says a broken outline does not go around in a circle.
+    let mut seen = HashSet::new();
+    while let Some(mut entry) = entries.pop() {
+        if !seen.insert(entry.as_indirect()?) {
+            continue;
+        }
+        if resolve_destination(pdf, &entry).is_err() {
+            entry.dict_delete("Dest")?;
+            entry.dict_delete("A")?;
+        }
+        entries.extend(entry.get_dict("Next")?);
+        entries.extend(entry.get_dict("First")?);
+    }
+    Ok(())
+}
+
+/// Looks up what MuPDF does for the destination of an outline `entry`, to
+/// fail where it would.
+fn resolve_destination(pdf: &PdfDocument, entry: &PdfObject) -> Result<(), Error> {
+    let destination = match (entry.get_dict("Dest")?, entry.get_dict("A")?) {
+        (Some(destination), _) => Some(destination),
+        // The other actions lead out of the document, where there is nothing
+        // to look up.
+        (None, Some(action)) => match action.get_dict("S")? {
+            Some(kind) if kind.as_name()? == b"GoTo" => action.get_dict("D")?,
+            _ => None,
+        },
+        (None, None) => None,
+    };
+    let Some(destination) = destination else {
+        return Ok(());
+    };
+    if destination.is_name()? || destination.is_string()? {
+        let name = if destination.is_name()? {
+            destination.as_name()?
+        } else {
+            destination.as_string()?.into_bytes()
+        };
+        let encoded: String = name.iter().map(|byte| format!("%{byte:02X}")).collect();
+        pdf.resolve_link(&format!("#nameddest={encoded}"))?;
+    } else if let Some(mut page) = destination.get_array(0)? {
+        if page.is_int()? {
+            page = pdf.find_page(page.as_int()?)?;
+        } else {
+            pdf.lookup_page_number(&page)?;
+        }
+        if page.is_dict()? {
+            page.page_ctm()?;
+        }
+    }
+    Ok(())
 }
 
 /// The links on `page`, or none if they cannot be read. A link within the
