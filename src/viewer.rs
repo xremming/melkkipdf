@@ -1635,7 +1635,12 @@ impl Viewer {
             let last = inner.specs.len().saturating_sub(1) as i32;
             let target = (inner.current_row as i32 + dir).clamp(0, last) as usize;
             if target == inner.current_row {
-                return; // at the first/last page already
+                // At the first or last page already. The push starts over, and
+                // whatever the same scroll moved across still shows.
+                inner.overscroll = 0.0;
+                drop(inner);
+                self.push_paged_offsets();
+                return;
             }
             inner.current_row = target;
             inner.paged_scroll_x = 0.0;
