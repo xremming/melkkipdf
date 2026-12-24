@@ -2609,6 +2609,9 @@ export component MainWindow inherits Window {
             clicked => {
                 root.help-open = false;
             }
+            // Keeps the wheel from the document, over the page too where the
+            // page has no use for it.
+            scroll-event => { accept }
         }
 
         help-panel := Rectangle {

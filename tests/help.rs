@@ -57,6 +57,49 @@ fn the_document_keeps_still_under_the_help() {
 }
 
 #[test]
+fn the_wheel_does_not_scroll_the_document_under_the_help() {
+    let t = Tabs::new();
+    t.open("a.pdf", 20);
+    // Tall enough for the whole help page, which then has no use for the
+    // wheel itself.
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 2000.0));
+    t.window.show().unwrap();
+    // Each turn is an event of its own time, as one arriving with another
+    // would go wherever that one went.
+    let wheel = |x: f32, y: f32| {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+        t.window.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(x, y),
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+    };
+    // Beside the help page, on the dimmed window, and on the page itself.
+    let places = [(600.0, 1990.0), (600.0, 1000.0)];
+
+    press(&t, "?");
+    for (x, y) in places {
+        wheel(x, y);
+        assert_eq!(t.window.get_scroll_y(), 0.0, "the document scrolled from {x}, {y}");
+    }
+    t.viewer(0).set_continuous(false);
+    for (x, y) in places {
+        wheel(x, y);
+        assert_eq!(t.window.get_current_page(), 1, "the page turned from {x}, {y}");
+    }
+
+    // Put away, the wheel reaches the document again.
+    t.viewer(0).set_continuous(true);
+    press(&t, Key::Escape);
+    for (x, y) in places {
+        let before = t.window.get_scroll_y();
+        wheel(x, y);
+        assert!(t.window.get_scroll_y() < before, "nothing scrolled from {x}, {y}");
+    }
+}
+
+#[test]
 fn the_help_ends_with_the_licence_notice() {
     let t = shown();
     // The search leaves out what is scrolled out of view, and with the
