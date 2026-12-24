@@ -573,8 +573,11 @@ fn picture(pixmap: &Pixmap) -> Picture {
     Picture { width, height, rgba }
 }
 
-/// Target width, in pixels, for sidebar page thumbnails.
+/// The box, in pixels, a sidebar page thumbnail is rendered to fit. The
+/// width decides for a page of ordinary proportions, and the height keeps
+/// that of a long strip from growing past any use, or past all memory.
 const THUMB_WIDTH: f32 = 150.0;
+const THUMB_HEIGHT: f32 = 300.0;
 
 /// The longer side, in pixels, of an embedded image's preview in the sidebar.
 const PREVIEW_PX: f32 = 160.0;
@@ -683,9 +686,11 @@ fn render_preview(
 /// Renders one page at thumbnail size.
 fn render_thumbnail(document: &Document, page: i32) -> Result<PageBuffer, Error> {
     let page = document.load_page(page)?;
-    let width = page.bounds()?.width().max(1.0);
-    let scale = THUMB_WIDTH / width;
-    let matrix = Matrix::new_scale(scale, scale);
+    let bounds = page.bounds()?;
+    let (width, height) = (bounds.width().max(1.0), bounds.height().max(1.0));
+    let scale = (THUMB_WIDTH / width).min(THUMB_HEIGHT / height);
+    // However thin a strip gets, it needs a pixel to be drawn in.
+    let matrix = Matrix::new_scale(scale.max(1.0 / width), scale.max(1.0 / height));
     let pixmap = page.to_pixmap(&matrix, &Colorspace::device_rgb(), false, true)?;
     Ok(pixmap_to_buffer(&pixmap))
 }
@@ -784,8 +789,8 @@ mod tests {
 
     use super::{
         AbortSlot, LruCache, MAX_RENDER_PX, Registration, RenderControl, RenderRequest,
-        SCREENSHOT_DPI, ScreenshotRequest, Shot, capped_scale, render_page, render_screenshot,
-        screenshot_scale,
+        SCREENSHOT_DPI, ScreenshotRequest, Shot, THUMB_HEIGHT, THUMB_WIDTH, capped_scale,
+        render_page, render_screenshot, render_thumbnail, screenshot_scale,
     };
     use crate::search::Area;
 
@@ -870,6 +875,22 @@ mod tests {
         let buffer = render_page(&document, 0, 30.0, &Cookie::new().unwrap()).unwrap();
         assert_eq!(buffer.height(), MAX_RENDER_PX as u32);
         assert!(buffer.width() < buffer.height());
+    }
+
+    #[test]
+    fn a_thumbnail_fits_its_box_whatever_the_shape_of_the_page() {
+        let mut document = PdfDocument::new();
+        document.new_page(Size::A4).unwrap();
+        document.new_page(Size::new(10.0, 14400.0)).unwrap();
+        document.new_page(Size::new(14400.0, 10.0)).unwrap();
+        document.new_page(Size::new(1.0, 1_000_000.0)).unwrap();
+        for page in 0..4 {
+            let buffer = render_thumbnail(&document, page).unwrap();
+            let (width, height) = (buffer.width() as f32, buffer.height() as f32);
+            assert!(width <= THUMB_WIDTH && height <= THUMB_HEIGHT, "{width}x{height}");
+            assert!(width >= 1.0 && height >= 1.0, "{width}x{height}");
+        }
+        assert_eq!(render_thumbnail(&document, 0).unwrap().width() as f32, THUMB_WIDTH);
     }
 
     #[test]
