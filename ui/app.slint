@@ -1121,6 +1121,14 @@ export component MainWindow inherits Window {
     property <int> tab-drop-index: root.dragged-tab < 0 || root.tab-stride <= 0
         ? root.dragged-tab
         : max(0, min(root.tabs.length - 1, root.dragged-tab + round(root.tab-drag-x / root.tab-stride)));
+    // A tab closed in the middle of its drag never says the drag is over, and
+    // one closed before it moves it to another place. A drag still going on
+    // sets the two again as the pointer moves.
+    property <int> tab-count: root.tabs.length;
+    changed tab-count => {
+        root.dragged-tab = -1;
+        root.tab-drag-x = 0;
+    }
 
     // Open a new PDF in a new tab (prompts for a file with a native picker).
     callback open-document();
