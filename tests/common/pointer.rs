@@ -76,6 +76,20 @@ pub fn cancel(t: &Tabs) {
     t.window.window().dispatch_event(WindowEvent::internal(BackendMouseEvent::Exit));
 }
 
+/// The trackpad reports a pinch at a point that came to nothing.
+pub fn pinch(t: &Tabs, (x, y): (f32, f32)) {
+    let position = logical_point_from_api(LogicalPosition::new(x, y));
+    for (delta, phase) in
+        [(0.0, TouchPhase::Started), (0.1, TouchPhase::Moved), (0.0, TouchPhase::Ended)]
+    {
+        t.window.window().dispatch_event(WindowEvent::internal(BackendMouseEvent::PinchGesture {
+            position,
+            delta,
+            phase,
+        }));
+    }
+}
+
 /// Finger `id` lands, moves or lifts at a point of the window.
 pub fn touch(t: &Tabs, id: i32, (x, y): (f32, f32), phase: TouchPhase) {
     t.window.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {

@@ -9,7 +9,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Scratch, write_text_pdf};
+use common::{Scratch, pointer, write_text_pdf};
 use i_slint_backend_testing::mock_elapsed_time;
 use melkkipdf::testing::{Harness, Tabs, selection_areas};
 use slint::ComponentHandle;
@@ -171,6 +171,150 @@ fn a_page_without_text_selects_nothing() {
     drag(&h, 0, at(0, 0), at(3, 0));
     assert!(h.selection(0).is_empty());
     assert_eq!(h.viewer.selected_text(), None);
+}
+
+/// Shows a window with a document of ten pages of text, and drags from the
+/// first page to below the window's bottom edge, holding there until that
+/// page has scrolled well out of view.
+fn dragged_off_the_first_page() -> Tabs {
+    let t = Tabs::new();
+    t.open("a.pdf", 10);
+    t.index_text(0, &[&["the cat sat"] as &[&str]; 10]);
+    pointer::show(&t);
+    let (x, y) = at(0, 4);
+    pointer::press(&t, pointer::on_top_page(&t, x, y));
+    pointer::move_to(&t, (500.0, 1000.0));
+    for _ in 0..24 {
+        pointer::pump(&t);
+    }
+    assert!(t.window.get_current_page() > 2, "the drag did not scroll the pages");
+    assert!(t.window.get_current_page() < 9, "the drag ran to the end already");
+    t
+}
+
+#[test]
+fn a_drag_held_past_the_edge_ends_wherever_it_is_let_go_of() {
+    let t = dragged_off_the_first_page();
+    pointer::release(&t, (500.0, 1000.0));
+    let (scrolled, text) = (t.window.get_scroll_y(), t.viewer(0).selected_text());
+    for _ in 0..5 {
+        pointer::pump(&t);
+    }
+    assert_eq!(t.window.get_scroll_y(), scrolled, "the pages scrolled on after the release");
+    assert_eq!(t.viewer(0).selected_text(), text);
+
+    // The pointer is let go of too, so moving it selects nothing more and
+    // the next press reaches the page under it.
+    pointer::move_to(&t, (500.0, 300.0));
+    assert_eq!(t.viewer(0).selected_text(), text);
+    pointer::press(&t, (500.0, 300.0));
+    pointer::release(&t, (500.0, 300.0));
+    assert_eq!(t.viewer(0).selected_text(), None);
+}
+
+#[test]
+fn a_drag_goes_on_once_the_page_it_began_on_has_left_the_view() {
+    let t = dragged_off_the_first_page();
+    // Back into the view, a little way into the text of the page there.
+    let (x, y) = after(0, 2);
+    let (x, _) = pointer::on_top_page(&t, x, y);
+    pointer::move_to(&t, (x, 450.0));
+    let scrolled = t.window.get_scroll_y();
+    pointer::pump(&t);
+    assert_eq!(t.window.get_scroll_y(), scrolled, "the pages scrolled on inside the view");
+    let pages = |t: &Tabs| {
+        let text = t.viewer(0).selected_text().unwrap_or_default();
+        (text.lines().count(), text)
+    };
+    let (before, _) = pages(&t);
+
+    // The wheel still scrolls the pages under the drag, and the selection
+    // reaches on to the page that comes under the pointer.
+    pointer::wheel(&t, (x, 450.0), 0.0, -2400.0);
+    pointer::pump(&t);
+    let (scrolled_to, _) = pages(&t);
+    assert!(scrolled_to > before, "the selection stayed at {scrolled_to} pages");
+
+    // And back up, onto the first line of the page at the top of the view.
+    let (x, y) = after(0, 2);
+    let (x, y) = pointer::on_top_page(&t, x, y);
+    let (_, all) = pages(&t);
+    pointer::move_to(&t, (x, y));
+    let (_, text) = pages(&t);
+    assert!(all.starts_with(&text) && text.ends_with("the"), "selected {text:?}");
+    pointer::release(&t, (x, y));
+    assert_eq!(pages(&t).1, text);
+}
+
+#[test]
+fn a_drag_goes_on_over_pages_wider_than_the_view_scrolled_across() {
+    let t = Tabs::new();
+    t.open("a.pdf", 10);
+    t.index_text(0, &[&["the cat sat"] as &[&str]; 10]);
+    pointer::show(&t);
+    while t.window.get_density() * 600.0 < 1300.0 {
+        t.viewer(0).zoom_in();
+    }
+    t.window.set_scroll_x(-60.0);
+    pointer::pump(&t);
+    let (x, y) = at(0, 4);
+    let from = pointer::on_top_page(&t, x, y);
+    pointer::press(&t, from);
+    for _ in 0..4 {
+        pointer::wheel(&t, from, 0.0, -2000.0);
+        pointer::pump(&t);
+    }
+    let (x, y) = after(0, 2);
+    pointer::move_to(&t, pointer::on_top_page(&t, x, y));
+    let text = t.viewer(0).selected_text().unwrap_or_default();
+    assert!(text.starts_with("cat sat\nthe cat sat\n") && text.ends_with("\nthe"), "{text:?}");
+}
+
+#[test]
+fn opening_the_menu_ends_a_drag() {
+    let t = Tabs::new();
+    t.open("a.pdf", 1);
+    t.index_text(0, &[&["the cat sat"]]);
+    pointer::show(&t);
+    let place = |(x, y): (f32, f32)| pointer::on_top_page(&t, x, y);
+    pointer::press(&t, place(at(0, 0)));
+    pointer::move_to(&t, place(after(0, 2)));
+    pointer::press_right(&t, place(after(0, 2)));
+    pointer::move_to(&t, place(after(0, 6)));
+    // What was dragged over so far is what the menu copies.
+    assert_eq!(t.viewer(0).selected_text().as_deref(), Some("the"));
+}
+
+#[test]
+fn a_pinch_on_the_trackpad_does_not_end_a_drag() {
+    for continuous in [false, true] {
+        let t = Tabs::new();
+        t.open("a.pdf", 2);
+        t.index_text(0, &[&["the cat sat"], &[]]);
+        pointer::show(&t);
+        t.viewer(0).set_continuous(continuous);
+        pointer::pump(&t);
+        let place = |(x, y): (f32, f32)| pointer::on_top_page(&t, x, y);
+        let density = t.window.get_density();
+        pointer::press(&t, place(at(0, 0)));
+        pointer::move_to(&t, place(after(0, 2)));
+        pointer::pinch(&t, place(after(0, 2)));
+        assert_eq!(t.window.get_density(), density, "the pinch zoomed during the drag");
+        let selected = || t.viewer(0).selected_text();
+        pointer::move_to(&t, place(after(0, 6)));
+        assert_eq!(selected().as_deref(), Some("the cat"), "continuous: {continuous}");
+        pointer::pinch(&t, place(after(0, 6)));
+        assert_eq!(t.window.get_density(), density, "another pinch zoomed during the drag");
+        pointer::release(&t, place(after(0, 6)));
+
+        // Let go of, it neither goes on nor keeps the next press from the page.
+        pointer::move_to(&t, place(after(0, 9)));
+        assert_eq!(selected().as_deref(), Some("the cat"));
+        pointer::press(&t, place(at(0, 4)));
+        pointer::move_to(&t, place(after(0, 6)));
+        pointer::release(&t, place(after(0, 6)));
+        assert_eq!(selected().as_deref(), Some("cat"));
+    }
 }
 
 #[test]

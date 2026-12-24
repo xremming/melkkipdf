@@ -1487,6 +1487,10 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<App>) {
             })
         }
     });
+    window.on_drag_over({
+        let app = app.clone();
+        move |x, y| app.with_viewer(|v| v.drag_over(x, y))
+    });
     // The pointer over a page, or gone from it, for the cursor to show a
     // link under it.
     window.on_hover_page({

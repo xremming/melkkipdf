@@ -2943,6 +2943,43 @@ impl Viewer {
         self.drag_scroll.stop();
     }
 
+    /// The pointer is at `x`, `y` in logical pixels from the corner of the
+    /// page area while a drag goes on whose page has left the view, taking
+    /// with it the element that reported the drag from that page's corner.
+    pub fn drag_over(&self, x: f32, y: f32) {
+        let captured = self.capture.borrow().map(|capture| capture.page);
+        let selected = {
+            let selection = self.selection.borrow();
+            let pressed = selection.pending_link.as_ref().map(|&(page, ..)| page);
+            selection.drag.map(|(page, ..)| page).or(pressed)
+        };
+        let Some(page) = captured.or(selected) else {
+            return;
+        };
+        let point = {
+            let inner = self.inner.borrow();
+            let Some((origin_x, origin_y)) = page_origin_px(&inner, page) else {
+                return;
+            };
+            let (content_x, content_y) = if inner.continuous {
+                // Rows are centred across the list's content, which is wider
+                // than the view when they are, and scrolled by the reader.
+                let view_w = inner.view.map_or(0.0, |(width, _)| width);
+                let offset_x = self.window().map_or(0.0, |window| window.get_scroll_x());
+                (offset_x + (list_content_width(&inner) - view_w) / 2.0, -inner.scroll_px)
+            } else {
+                paged_origin(&inner)
+            };
+            let density = page_density(&inner, page);
+            ((x - content_x - origin_x) / density, (y - content_y - origin_y) / density)
+        };
+        if captured.is_some() {
+            self.capture_to(point.0, point.1);
+        } else {
+            self.select_to(page, point.0, point.1);
+        }
+    }
+
     /// The wheel turned by `delta_x`, `delta_y` during a drag, which holds the
     /// pointer, so the view scrolls here instead and the drag goes on from
     /// where the pointer now is over the moved pages. In paged mode only

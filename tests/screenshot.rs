@@ -120,6 +120,29 @@ fn shown(continuous: bool) -> Tabs {
 }
 
 #[test]
+fn a_drag_scrolled_away_from_its_page_still_ends_with_a_shot() {
+    let t = shown(true);
+    let from = pointer::on_top_page(&t, 100.0, 700.0);
+    pointer::press(&t, from);
+    let to = (from.0 + 50.0, from.1 + 20.0);
+    pointer::move_to(&t, to);
+    for _ in 0..4 {
+        pointer::wheel(&t, to, 0.0, -1000.0);
+        pointer::pump(&t);
+    }
+    // Let go of below the window, where there is no page.
+    pointer::release(&t, (to.0, 1000.0));
+    assert!(!t.viewer(0).capturing());
+    let requests = t.take_screenshot_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].page, 0);
+    let Shot::Area(shot) = requests[0].shot else { panic!("took {:?}", requests[0].shot) };
+    assert!((shot.x - 100.0).abs() < 0.5 && (shot.y - 700.0).abs() < 0.5, "took {shot:?}");
+    let width = 50.0 / t.window.get_density();
+    assert!((shot.width - width).abs() < 0.5 && (shot.height - 100.0).abs() < 0.5, "took {shot:?}");
+}
+
+#[test]
 fn a_pinch_takes_no_screenshot() {
     let t = shown(false);
     let (x, y) = pointer::on_top_page(&t, 100.0, 100.0);
@@ -133,6 +156,26 @@ fn a_pinch_takes_no_screenshot() {
     let mode = t.window.global::<melkkipdf::testing::Screenshot>();
     assert!(!mode.get_dragging(), "the outline is still there");
     assert!(mode.get_active(), "the mode ended without a shot");
+}
+
+#[test]
+fn a_pinch_on_the_trackpad_does_not_end_a_drag() {
+    for continuous in [false, true] {
+        let t = shown(continuous);
+        let from = pointer::on_top_page(&t, 100.0, 100.0);
+        pointer::press(&t, from);
+        pointer::move_to(&t, (from.0 + 50.0, from.1 + 50.0));
+        pointer::pinch(&t, (from.0 + 50.0, from.1 + 50.0));
+        pointer::move_to(&t, (from.0 + 100.0, from.1 + 80.0));
+        pointer::release(&t, (from.0 + 100.0, from.1 + 80.0));
+        let requests = t.take_screenshot_requests();
+        assert_eq!(requests.len(), 1, "continuous: {continuous}");
+        let Shot::Area(shot) = requests[0].shot else { panic!("took {:?}", requests[0].shot) };
+        let density = t.window.get_density();
+        assert!((shot.width - 100.0 / density).abs() < 0.5, "took {shot:?}");
+        // The list sits 2 pixels into its place on macOS.
+        assert!((shot.height - 80.0 / density).abs() < 2.5, "took {shot:?}");
+    }
 }
 
 #[test]

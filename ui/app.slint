@@ -34,10 +34,15 @@ export global Screenshot {
     in-out property <float> height;
 }
 
-// The press on a page the drag going on began with.
+// The left button, or a finger, held since a press on a page. Kept apart from
+// the page, which a drag can scroll out of view and so out of existence.
 global PagePress {
+    in-out property <bool> held;
     // The finger that pressed, or 0 for the mouse.
     in-out property <int> finger;
+    // Whether the drag goes on without the page, which has lost the pointer
+    // while the button is still held (see `held` in the window).
+    in-out property <bool> handed-over;
 }
 
 // An area of a page to highlight, such as a search hit, in points from the
@@ -298,10 +303,13 @@ component PageImageView inherits Rectangle {
             : (root.link-hovered ? MouseCursor.pointer : MouseCursor.default);
         pointer-event(event) => {
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                PagePress.held = true;
                 PagePress.finger = event.touch-finger-id;
+                PagePress.handed-over = false;
                 root.select-from(entry.page, self.mouse-x / (root.density * 1px), self.mouse-y / (root.density * 1px));
             }
             if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                PagePress.held = false;
                 // A second finger landing, as for a pinch, ends the press of
                 // the first, which has not let go.
                 if (event.touch-finger-id == PagePress.finger) {
@@ -310,13 +318,20 @@ component PageImageView inherits Rectangle {
                     root.select-cancel();
                 }
             }
-            if (event.kind == PointerEventKind.cancel) {
+            if (event.kind == PointerEventKind.cancel && !PagePress.handed-over) {
+                PagePress.held = false;
                 root.select-cancel();
             }
             if (event.kind == PointerEventKind.move && !self.pressed) {
                 root.hover(entry.page, self.mouse-x / (root.density * 1px), self.mouse-y / (root.density * 1px));
             }
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                // The menu takes the pointer, and with it the release that
+                // would end a drag going on.
+                if (PagePress.held) {
+                    PagePress.held = false;
+                    root.select-cancel();
+                }
                 page-menu.show({ x: self.mouse-x, y: self.mouse-y });
             }
         }
@@ -1179,11 +1194,14 @@ export component MainWindow inherits Window {
     // points from its corner, dragged to a point measured from that same
     // page, and let go, or had the press taken away by another gesture; the
     // wheel turned during the drag (delta-x, delta-y, shift); and the
-    // selection is to be copied, cleared, or made the whole document.
+    // selection is to be copied, cleared, or made the whole document. Once
+    // the page has left the view, the drag goes on over the page area, at a
+    // point in pixels from its corner.
     callback select-from(int, float, float);
     callback select-to(int, float, float);
     callback select-done();
     callback select-cancel();
+    callback drag-over(float, float);
     // The pointer over a page at a point in points from its corner, or
     // gone from the page, for Rust to say whether a link is under it.
     callback hover-page(int, float, float);
@@ -2159,6 +2177,9 @@ export component MainWindow inherits Window {
                         if root.page-count > 0: ScaleRotateGestureHandler {
                             width: 100%;
                             height: 100%;
+                            // The mouse may not zoom while it drags: a pinch
+                            // would hold the pointer, and with it the release.
+                            enabled: !PagePress.held;
                             started => {
                                 root.pinch-started();
                             }
@@ -2740,6 +2761,47 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    // The page a drag began on holds the pointer until it scrolls out of
+    // view and is destroyed, or until a pinch on the trackpad, which Slint
+    // takes the pointer from it for. The drag goes on here from then, over
+    // everything and far past the window's edges, so it ends wherever it is
+    // let go of.
+    if PagePress.held: held := TouchArea {
+        property <length> reach: 100000px;
+        x: -self.reach;
+        y: -self.reach;
+        width: root.width + 2 * self.reach;
+        height: root.height + 2 * self.reach;
+        mouse-cursor: Screenshot.active ? MouseCursor.crosshair : MouseCursor.default;
+        function drag() {
+            root.drag-over(
+                (self.mouse-x - self.reach - content.absolute-position.x) / 1px,
+                (self.mouse-y - self.reach - content.absolute-position.y) / 1px);
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.move) {
+                // The page only hears that it has lost the pointer after this.
+                // Of a finger it has, as that is a pinch or a scroll.
+                PagePress.handed-over = event.touch-finger-id == 0;
+                self.drag();
+            }
+            // A press means the release was lost, so it ends the drag too.
+            if (event.button == PointerEventButton.left && event.kind != PointerEventKind.move) {
+                PagePress.held = false;
+                if (event.kind == PointerEventKind.up && event.touch-finger-id == PagePress.finger) {
+                    self.drag();
+                    root.select-done();
+                } else {
+                    root.select-cancel();
+                }
+            }
+        }
+        scroll-event(event) => {
+            root.select-scroll(event.delta-x / 1px, event.delta-y / 1px, event.modifiers.shift);
+            return accept;
         }
     }
 
