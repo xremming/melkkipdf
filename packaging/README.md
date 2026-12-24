@@ -14,7 +14,7 @@ both use.
 | `common/third-party-licenses.txt`        | The licences of everything built into the viewer but its own (generated) |
 | `common/generate-licenses.sh`            | Regenerates the above from `Cargo.lock` and `common/licenses/` |
 | `flatpak/io.github.xremming.MelkkiPDF.yml` | Flatpak manifest                          |
-| `flatpak/io.github.xremming.MelkkiPDF.desktop` | Desktop entry, incl. the `application/pdf` association |
+| `flatpak/io.github.xremming.MelkkiPDF.desktop` | Desktop entry, incl. the types of the documents it opens |
 | `flatpak/io.github.xremming.MelkkiPDF.metainfo.xml` | AppStream metadata for software centres |
 | `flatpak/cargo-sources.json`             | Every crate as a flatpak source (generated) |
 | `flatpak/generate-cargo-sources.sh`      | Regenerates the above from `Cargo.lock`     |

@@ -69,8 +69,11 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/MelkkiPDF.icns"
 
-# The Alternate rank lists the viewer under Open With without taking over as
-# the default for PDFs; the user can still choose it as the default in Finder.
+# The document types are what DOCUMENT_KINDS in src/lib.rs offers in the open
+# dialog; keep them equal. The Alternate rank lists the viewer under Open With
+# without taking over as the default for any of them; the user can still choose
+# it as the default in Finder. The imported types are the ones macOS has no name
+# for, under the names other applications give them.
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -94,7 +97,105 @@ cat > "$app/Contents/Info.plist" <<EOF
             <key>CFBundleTypeName</key><string>PDF Document</string>
             <key>CFBundleTypeRole</key><string>Viewer</string>
             <key>LSHandlerRank</key><string>Alternate</string>
-            <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.adobe.pdf</string>
+                <string>com.adobe.illustrator.ai-image</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>XPS Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.microsoft.xps</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>E-book</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.idpf.epub-container</string>
+                <string>org.mobipocket.mobi</string>
+                <string>org.fictionbook.fb2</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Office Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.openxmlformats.wordprocessingml.document</string>
+                <string>org.openxmlformats.spreadsheetml.sheet</string>
+                <string>org.openxmlformats.presentationml.presentation</string>
+                <string>com.hancom.hwpx</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Web Page</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.html</string>
+                <string>public.xhtml</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Plain Text</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.plain-text</string>
+            </array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.microsoft.xps</string>
+            <key>UTTypeDescription</key><string>XPS Document</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>xps</string><string>oxps</string></array>
+                <key>public.mime-type</key><array><string>application/vnd.ms-xpsdocument</string><string>application/oxps</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.mobipocket.mobi</string>
+            <key>UTTypeDescription</key><string>Mobipocket E-book</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>mobi</string><string>prc</string></array>
+                <key>public.mime-type</key><array><string>application/x-mobipocket-ebook</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.fictionbook.fb2</string>
+            <key>UTTypeDescription</key><string>FictionBook E-book</string>
+            <key>UTTypeConformsTo</key><array><string>public.xml</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>fb2</string></array>
+                <key>public.mime-type</key><array><string>application/x-fictionbook+xml</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.hancom.hwpx</string>
+            <key>UTTypeDescription</key><string>HWPX Document</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>hwpx</string></array>
+                <key>public.mime-type</key><array><string>application/x-hwpx</string></array>
+            </dict>
         </dict>
     </array>
 </dict>

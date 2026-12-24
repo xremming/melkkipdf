@@ -7,7 +7,8 @@ Exec=melkkipdf %F
 Icon=io.github.xremming.MelkkiPDF
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;
+# What DOCUMENT_KINDS in src/lib.rs offers in the open dialog; keep them equal.
+MimeType=application/pdf;application/illustrator;application/vnd.ms-xpsdocument;application/oxps;application/epub+zip;application/x-mobipocket-ebook;application/x-fictionbook+xml;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/x-hwpx;text/html;application/xhtml+xml;text/plain;
 StartupNotify=true
 StartupWMClass=io.github.xremming.MelkkiPDF
 Keywords=pdf;document;viewer;reader;
