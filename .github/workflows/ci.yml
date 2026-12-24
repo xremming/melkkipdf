@@ -134,7 +134,7 @@ jobs:
 
       - run: mise run flatpak:runtime
 
-      # The same script a release runs, so the publish path itself is covered.
+      # The same scripts a release runs, so the publish path itself is covered.
       # No signing key in the environment, so the repo comes out unsigned.
       - run: mise run flatpak:build
 

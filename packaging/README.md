@@ -19,7 +19,8 @@ both use.
 | `flatpak/cargo-sources.json`             | Every crate as a flatpak source (generated) |
 | `flatpak/generate-cargo-sources.sh`      | Regenerates the above from `Cargo.lock`     |
 | `flatpak/index.html`                     | Landing page; `@BASE_URL@` and `@APP_ID@` are filled in at publish time |
-| `flatpak/publish.sh`                     | Builds the repo and lays out the Pages site |
+| `flatpak/build.sh`                       | Builds the flatpak into an unsigned repo    |
+| `flatpak/publish.sh`                     | Signs the repo, given a key, and lays out the Pages site |
 | `flatpak/check.sh`                       | Checks the installed flatpak runs, ships the model, and its metadata validates |
 | `macos/build-app.sh`                     | Builds `target/MelkkiPDF.app`, ad hoc signed unless given a Developer ID |
 | `macos/dmg.sh`                           | Packs the app into `target/MelkkiPDF-<version>.dmg`, notarizing both when given a key |
@@ -42,7 +43,7 @@ open it, and drag MelkkiPDF onto Applications.
 ## Building locally
 
 Needs `flatpak-builder` (or the `org.flatpak.Builder` flatpak, which
-`publish.sh` falls back to) and the runtime:
+`build.sh` falls back to) and the runtime:
 
 ```sh
 mise run flatpak:runtime
@@ -238,16 +239,19 @@ approval and asking before it pushes. By hand:
    Add repository secrets `FLATPAK_GPG_PRIVATE_KEY` (the armoured private key)
    and `FLATPAK_GPG_KEY_ID`. The workflow picks them up automatically and
    embeds the public key in the `.flatpakref`. Without them the repo is
-   published unsigned, which works but warns.
+   published unsigned, which works but warns. Only the `sign` job sees them,
+   and it runs `publish.sh` on the repo the `build` job made, so none of the
+   code a build downloads and runs gets near the key.
 
    Keep the key: re-publishing under a *different* key breaks updates for
    everyone who already installed.
 
-   To test signing locally, put `GPG_HOMEDIR` somewhere under `$HOME`. A
-   flatpak gets its own `/tmp`, so a keyring (or repo) under `/tmp` is
-   invisible to the `org.flatpak.Builder` sandbox and the export fails with
-   `mkdirat: No such file or directory`. CI is unaffected: it uses the
-   distribution's flatpak-builder, which is not sandboxed.
+   To test signing locally, set `GPG_KEY_ID`, and `GPG_HOMEDIR` for a keyring
+   of its own, when running `mise run flatpak:build`. A `REPO_DIR` has to be
+   somewhere under `$HOME`: a flatpak gets its own `/tmp`, so a repo under
+   `/tmp` is invisible to the `org.flatpak.Builder` sandbox and the export
+   fails with `mkdirat: No such file or directory`. CI is unaffected: it uses
+   the distribution's flatpak-builder, which is not sandboxed.
 
 3. Give the macOS workflow what it signs and notarizes with, from an Apple
    Developer Program membership:

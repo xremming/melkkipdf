@@ -119,9 +119,14 @@ flatpak install --user --assumeyes flathub \
     org.freedesktop.Sdk.Extension.llvm21//25.08
 """
 
+[tasks."flatpak:repo"]
+description = "Build the flatpak into packaging/flatpak/repo"
+depends = ["flatpak:sources", "licenses"]
+run = "packaging/flatpak/build.sh"
+
 [tasks."flatpak:build"]
 description = "Build the flatpak into packaging/flatpak/repo and lay out the site"
-depends = ["flatpak:sources", "licenses"]
+depends = ["flatpak:repo"]
 run = "packaging/flatpak/publish.sh"
 
 [tasks."flatpak:install"]
