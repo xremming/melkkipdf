@@ -18,6 +18,7 @@ mod links;
 #[cfg(target_os = "macos")]
 mod macos;
 mod opener;
+mod reading;
 mod render;
 mod screenshot;
 mod search;
@@ -379,17 +380,17 @@ impl App {
     /// Starts reading the document of the tab at `index`, by the `path` it
     /// was asked for.
     ///
-    /// The settings on disk say so before any of it is read, until all of it
-    /// has been (see [`App::note_read`]). MuPDF is C, and a broken document
-    /// can take the whole process down, which nothing here gets to handle.
-    /// The next start then knows not to go straight back to it.
+    /// That is noted on disk before any of it is read, until all of it has been
+    /// (see [`App::note_read`]). MuPDF is C, and a broken document can take the
+    /// whole process down, which nothing here gets to handle. The next start
+    /// then knows not to go straight back to it.
     fn load(&self, index: usize, path: PathBuf) {
         let (id, canonical) = {
             let tab = &self.tabs.borrow()[index];
             (tab.id, tab.path.clone())
         };
         let notice = self.crash_notice();
-        self.store.borrow_mut().start_reading(&canonical);
+        self.store.borrow_mut().reading.start(&canonical);
         self.save();
         // Taken before the worker opens the file, so a change in between is
         // one too many read rather than one missed.
@@ -416,8 +417,7 @@ impl App {
     }
 
     /// Notes that the document `doc` has been read, once its indexer and its
-    /// cataloguer have both been through every page. The settings are only
-    /// written then, rather than along the way.
+    /// cataloguer have both been through every page.
     fn note_read(&self, doc: i32) {
         let path = self
             .tabs
@@ -430,10 +430,8 @@ impl App {
                     .is_some_and(|viewer| viewer.text_indexed() && viewer.images_catalogued())
             })
             .map(|tab| tab.path.clone());
-        if let Some(path) = path
-            && self.store.borrow_mut().finish_reading(&path)
-        {
-            self.save();
+        if let Some(path) = path {
+            self.store.borrow_mut().reading.finish(&path);
         }
     }
 
@@ -791,7 +789,7 @@ impl App {
             tabs.remove(index)
         };
         self.titles.remove(index);
-        self.store.borrow_mut().finish_reading(&removed.path);
+        self.store.borrow_mut().reading.close(&removed.path);
         // Taken now, while the viewer is still here to ask. A document that
         // never finished loading has nothing new to remember.
         if let Some(viewer) = &removed.viewer {
@@ -850,7 +848,9 @@ impl App {
     /// Whatever goes from tab to tab passes it over, since showing it would
     /// read it, which is for the reader to ask for.
     fn left_unread(&self, tab: &Tab) -> bool {
-        tab.viewer.is_none() && tab.loading.is_none() && self.store.borrow().is_reading(&tab.path)
+        tab.viewer.is_none()
+            && tab.loading.is_none()
+            && self.store.borrow().reading.crashed_on(&tab.path)
     }
 
     /// What the reader is told about the tabs left unread, if there are any.
@@ -1121,7 +1121,7 @@ impl App {
     /// Writes out what is remembered as the app closes. Whatever was still
     /// being read did not crash it.
     pub(crate) fn quit(&self) {
-        self.store.borrow_mut().finish_reading_all();
+        self.store.borrow_mut().reading.quit();
         self.save();
     }
 

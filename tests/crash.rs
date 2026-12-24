@@ -47,7 +47,7 @@ fn a_document_that_crashed_the_viewer_while_opening_is_left_unread() {
 
     // However often the viewer starts, and whether or not it was closed
     // properly since, until the tab is asked for.
-    for _ in 0..2 {
+    for closed_properly in [false, true, false] {
         let run = run_with(&settings);
         run.restore();
         assert_eq!(run.titles(), ["a.pdf", "c.pdf", "b.pdf"]);
@@ -60,7 +60,11 @@ fn a_document_that_crashed_the_viewer_while_opening_is_left_unread() {
         );
         run.finish_indexing();
         run.finish_cataloguing();
-        run.autosave();
+        if closed_properly {
+            run.save();
+        } else {
+            run.autosave();
+        }
     }
 
     // Read to the end this time, it is a document like any other.
@@ -198,6 +202,52 @@ fn closing_the_viewer_while_a_document_is_read_is_no_crash() {
     assert_eq!(run.active_tab(), 0);
     assert_eq!(run.window.get_page_count(), 2);
     assert_eq!(run.window.get_notice(), "");
+}
+
+#[test]
+fn a_document_another_viewer_is_still_reading_is_no_crash() {
+    let directory = Scratch::new("alive");
+    let settings = directory.join("documents.json");
+    let [a, b] = documents(&directory, ["a.pdf", "b.pdf"]);
+    let first = run_with(&settings);
+    read(&first, &a);
+    first.start_opening(&b);
+    first.autosave();
+
+    {
+        let second = run_with(&settings);
+        second.restore();
+        assert_eq!(second.window.get_notice(), "");
+        assert_eq!(second.active_tab(), 1);
+        assert_eq!(second.loaded(), [false, true]);
+        second.save();
+    }
+
+    // That the second closed properly says nothing of the first, which goes
+    // down after all.
+    drop(first);
+    let run = run_with(&settings);
+    run.restore();
+    assert_ne!(run.window.get_notice(), "");
+    assert_eq!(run.loaded(), [true, false]);
+}
+
+#[test]
+fn a_document_that_crashed_the_viewer_is_left_unread_though_another_viewer_runs() {
+    let directory = Scratch::new("beside");
+    let settings = directory.join("documents.json");
+    let [a, b] = documents(&directory, ["a.pdf", "b.pdf"]);
+    let first = run_with(&settings);
+    let _other = run_with(&settings);
+    read(&first, &a);
+    first.start_opening(&b);
+    first.autosave();
+    drop(first);
+
+    let run = run_with(&settings);
+    run.restore();
+    assert_ne!(run.window.get_notice(), "");
+    assert_eq!(run.loaded(), [true, false]);
 }
 
 #[test]

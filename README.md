@@ -172,10 +172,11 @@ file, `documents.json`:
 - Flatpak: `~/.var/app/io.github.xremming.MelkkiPDF/.local/state/melkkipdf/`.
 - macOS: `~/Library/Application Support/io.github.xremming.MelkkiPDF/`.
 
-The file also says which documents are being read. If one of them takes the
-viewer down, its tab comes back at the next start but is not read until you
-select it, so a broken document cannot keep the viewer from starting. Ctrl+Tab
-passes such a tab over.
+A file beside it, `documents.json.reading`, says which documents are being
+read, and any further viewer running at once has one of its own. If a document
+takes the viewer down, its tab comes back at the next start but is not read
+until you select it, so a broken document cannot keep the viewer from starting.
+Ctrl+Tab passes such a tab over.
 
 ## License
 
