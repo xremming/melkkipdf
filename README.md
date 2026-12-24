@@ -86,6 +86,9 @@ and about 500 MB. `mise run test:model` runs the tests that need it.
 
 - Tabs for keeping several documents open, with documents opened while the
   viewer runs added as tabs to its window
+- Reads a document again, keeping your place in it and your search, when you
+  open it again after its file has changed, as when exporting it from another
+  program
 - Reopens your tabs and each document's view where you left off, reading each
   document once you look at its tab, so a start with many tabs stays quick
 - Continuous and single-page reading modes

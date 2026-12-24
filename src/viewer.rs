@@ -18,7 +18,9 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use slint::{ComponentHandle, Image, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak,
+};
 
 use crate::images::{ImageKey, ImageSpot};
 use crate::links::{self, PageLink};
@@ -137,6 +139,15 @@ struct Place {
 enum Anchor {
     Continuous { row: usize, into_row: f32, from_middle: f32 },
     Paged { x: f32, y: f32 },
+}
+
+/// Where the reader is in a document, down to the point of the page in the
+/// view's corner, for the viewer that takes over once the document has been
+/// read again (see [`Viewer::resume`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Whereabouts {
+    page: usize,
+    corner: Option<Anchor>,
 }
 
 const ZOOM_STEP: f32 = 1.25;
@@ -1099,6 +1110,25 @@ impl Viewer {
     pub fn reading_page(&self) -> usize {
         let inner = self.inner.borrow();
         inner.specs.get(inner.current_row).map_or(0, |spec| reading_page_in(&inner, spec))
+    }
+
+    /// Where the reader is now. Asked of the viewer shown, since how far
+    /// across it is scrolled is only known while it is.
+    pub(crate) fn whereabouts(&self) -> Whereabouts {
+        Whereabouts { page: self.reading_page(), corner: self.anchor_at(0.0, 0.0) }
+    }
+
+    /// Takes the reader back to where another viewer of the same document
+    /// had them, in the same view, or to the last page if the document has
+    /// grown too short to hold it.
+    pub(crate) fn resume(&self, from: Whereabouts) {
+        self.nav_to_page(from.page);
+        if let Some(corner) = from.corner
+            && from.page < self.page_count()
+        {
+            self.restore_anchor(corner, 0.0, 0.0);
+            self.request_visible();
+        }
     }
 
     /// Puts a restored page at the top of the view. Paged mode shows it right
@@ -2213,6 +2243,21 @@ impl Viewer {
             highlights: ModelRc::default(),
             selection: ModelRc::default(),
         }
+    }
+
+    /// What is searched for, and how.
+    pub(crate) fn search(&self) -> (SharedString, SearchMode) {
+        let search = self.search.borrow();
+        (search.query.as_str().into(), search.mode)
+    }
+
+    /// Takes over the search of another viewer of the same document, for the
+    /// text to be searched as the indexer sends it. The view stays where it is,
+    /// as the reader has already been to what they looked for.
+    pub(crate) fn resume_search(&self, query: &str, mode: SearchMode) {
+        let mut search = self.search.borrow_mut();
+        search.query = query.to_string();
+        search.mode = mode;
     }
 
     /// Takes in `pages`, the text of the pages from `first_page` on that the

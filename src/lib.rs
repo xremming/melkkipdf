@@ -27,11 +27,12 @@ mod viewer;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
@@ -44,6 +45,8 @@ use render::{Loaded, RenderControl, Screenshot as Shot, WorkerMessage};
 use search::{IndexHandle, Indexed};
 use semantic::{Vectorized, Vectorizer};
 use settings::{Bookmark, PALETTE, SHAPES, Session, Shape, Store};
+
+use viewer::Whereabouts;
 
 pub use render::ThumbRequest;
 pub use viewer::{FitMode, ImageFilters, SearchMode, Spread, ViewSettings, Viewer, Workers};
@@ -113,6 +116,27 @@ struct Loading {
     control: RenderControl,
 }
 
+/// What tells one version of a file from the next: a program that saves over a
+/// file either writes a new one in its place or changes this one's time.
+#[derive(PartialEq)]
+struct FileVersion {
+    inode: u64,
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileVersion {
+    /// The version of the file at `path`, or `None` if there is none.
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 /// One open document: its viewer, plus what the window shows for it outside
 /// the viewer.
 struct Tab {
@@ -130,6 +154,14 @@ struct Tab {
     bookmarks: Rc<VecModel<BookmarkFlag>>,
     /// The page a bookmark jump left, which Tab flips back to.
     return_page: Option<usize>,
+    /// The file as it was when its workers were set to read it.
+    version: Option<FileVersion>,
+    /// Where the reader was when the document began to be read again, to be
+    /// taken back to once it is shown.
+    resume: Option<Whereabouts>,
+    /// What the reader was searching for when the document began to be read
+    /// again, until it has been.
+    search: Option<(SharedString, SearchMode)>,
     /// The worker reading the document, until it has.
     loading: Option<Loading>,
     /// The indexer reading the document's text for search, which stops when
@@ -265,10 +297,17 @@ impl App {
     /// freeze the window, and the tab says it is loading until the worker
     /// reports back (see [`App::receive_loads`]). A document that cannot be
     /// read then has its tab closed and the error shown.
+    ///
+    /// A document whose file has changed since it was read, as one exported
+    /// again has, is read again in its tab.
     pub(crate) fn open(&self, path: PathBuf) {
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if let Some(index) = self.find(&canonical) {
-            self.select(index);
+            if self.changed_on_disk(index) {
+                self.reload(index, path);
+            } else {
+                self.select(index);
+            }
             return;
         }
 
@@ -289,10 +328,51 @@ impl App {
             outline: ModelRc::default(),
             bookmarks,
             return_page: None,
+            version: None,
+            resume: None,
+            search: None,
             loading: None,
             indexer: None,
             cataloguer: None,
         })
+    }
+
+    /// Whether the document of the tab at `index` has been read, or is being,
+    /// from another version of its file than the one there now. One that has
+    /// gone has no newer version to read.
+    fn changed_on_disk(&self, index: usize) -> bool {
+        let tabs = self.tabs.borrow();
+        let tab = &tabs[index];
+        tab.version.is_some()
+            && FileVersion::of(&tab.path).is_some_and(|now| tab.version != Some(now))
+    }
+
+    /// Reads the document of the tab at `index` again from `path` and shows
+    /// it, in the view and at the place it is in now, with the search it has.
+    /// Everything that was read from the old file goes, as its workers would
+    /// go on reading the new one where the old one had its pages.
+    fn reload(&self, index: usize, path: PathBuf) {
+        let viewer = {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[index];
+            // What the old workers still send goes by the old id, and so
+            // nowhere.
+            tab.id = self.allocate_id();
+            tab.outline = ModelRc::default();
+            tab.indexer = None;
+            tab.cataloguer = None;
+            if let Some(viewer) = &tab.viewer {
+                tab.resume = Some(viewer.whereabouts());
+                tab.search = Some(viewer.search());
+            }
+            tab.viewer.take().map(|viewer| (viewer, tab.path.clone()))
+        };
+        if let Some((viewer, canonical)) = viewer {
+            self.store.borrow_mut().update(&canonical, viewer.settings());
+            viewer.deactivate();
+        }
+        self.load(index, path);
+        self.show(index);
     }
 
     /// Starts reading the document of the tab at `index`, by the `path` it
@@ -310,6 +390,9 @@ impl App {
         let notice = self.crash_notice();
         self.store.borrow_mut().start_reading(&canonical);
         self.save();
+        // Taken before the worker opens the file, so a change in between is
+        // one too many read rather than one missed.
+        let version = FileVersion::of(&canonical);
         let (pages, control) = render::spawn(
             path.clone(),
             id,
@@ -317,7 +400,11 @@ impl App {
             self.load_sender.clone(),
             self.shot_sender.clone(),
         );
-        self.tabs.borrow_mut()[index].loading = Some(Loading { path, pages, control });
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs[index].version = version;
+            tabs[index].loading = Some(Loading { path, pages, control });
+        }
         // The notice that it was not opened may still be up, as when it was
         // asked for on the command line.
         if let Some((window, notice)) = self.window.upgrade().zip(notice)
@@ -434,17 +521,28 @@ impl App {
             // The flags were shown before the outline arrived to name them.
             let bookmarks = self.store.borrow().bookmarks(&tab.path);
             tab.bookmarks.set_vec(flags(&bookmarks, &tab.outline, Some(pages)));
+            // Read again, the document may have lost the page.
+            tab.return_page = tab.return_page.filter(|&page| page < pages);
         }
-        if self.active.get() == Some(index) {
-            // The search field works while the tab is loading, and showing the
-            // viewer puts the viewer's own query in it.
-            if let Some(mode) = SearchMode::from_index(window.get_search_mode()) {
-                viewer.set_search_mode(mode);
-            }
-            let query = window.get_search_text();
+        let shown = self.active.get() == Some(index);
+        let kept = self.tabs.borrow_mut()[index].search.take();
+        // The search field works while the tab is loading, and showing the
+        // viewer puts the viewer's own query in it.
+        let (query, mode) = if shown {
+            let mode = SearchMode::from_index(window.get_search_mode()).unwrap_or_default();
+            (window.get_search_text(), mode)
+        } else {
+            kept.clone().unwrap_or_default()
+        };
+        if kept.is_some_and(|kept| kept == (query.clone(), mode)) {
+            viewer.resume_search(&query, mode);
+        } else {
+            viewer.set_search_mode(mode);
             if !query.is_empty() {
                 viewer.search_edited(&query);
             }
+        }
+        if shown {
             self.show(index);
         }
     }
@@ -480,6 +578,9 @@ impl App {
             bookmarks: Rc::new(VecModel::from(flags(&bookmarks, &outline, Some(pages)))),
             outline,
             return_page: None,
+            version: None,
+            resume: None,
+            search: None,
             loading: None,
             indexer: None,
             cataloguer: None,
@@ -624,7 +725,7 @@ impl App {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let Some((waiting, viewer, outline, bookmarks, return_page, title)) =
+        let Some((waiting, viewer, outline, bookmarks, return_page, title, search)) =
             self.tabs.borrow().get(index).map(|tab| {
                 let waiting = tab.viewer.is_none() && tab.loading.is_none();
                 (
@@ -634,6 +735,7 @@ impl App {
                     tab.bookmarks.clone(),
                     tab.return_page,
                     tab.title.clone(),
+                    tab.search.clone(),
                 )
             })
         else {
@@ -654,6 +756,10 @@ impl App {
         window.set_doc_title(title.clone());
         let Some(viewer) = viewer else {
             Self::clear_document(&window, &format!("Loading {title}…"));
+            if let Some((query, mode)) = search {
+                window.set_search_text(query);
+                window.set_search_mode(mode.index());
+            }
             if let Some(path) = waiting {
                 self.load(index, path);
             }
@@ -664,6 +770,10 @@ impl App {
         let (width, height) = self.viewport.get();
         if width > 0.0 && height > 0.0 {
             viewer.set_viewport(width, height);
+            let resume = self.tabs.borrow_mut()[index].resume.take();
+            if let Some(whereabouts) = resume {
+                viewer.resume(whereabouts);
+            }
         }
     }
 
