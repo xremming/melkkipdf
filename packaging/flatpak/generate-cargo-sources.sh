@@ -34,9 +34,12 @@ if ! echo "$generator_hash  $generator" | shasum -a 256 --check --status 2>/dev/
 fi
 
 # uv brings the generator's two dependencies along, and a Python if there is
-# none, without a virtualenv to keep.
+# none, without a virtualenv to keep. They are pinned like the generator: the
+# date holds back what they in turn depend on, as uv then takes nothing
+# uploaded to PyPI after it. Move it along with the versions.
 echo "Generating packaging/flatpak/cargo-sources.json."
-uv run --quiet --no-project --with aiohttp --with tomlkit \
+uv run --quiet --no-project --exclude-newer 2026-12-01T00:00:00Z \
+    --with aiohttp==3.14.5 --with tomlkit==0.15.3 \
     "$generator" Cargo.lock -o packaging/flatpak/cargo-sources.json
 
 echo "Done. Remember to commit packaging/flatpak/cargo-sources.json."
