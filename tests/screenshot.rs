@@ -92,6 +92,21 @@ fn a_drag_along_a_straight_line_takes_the_whole_page() {
 }
 
 #[test]
+fn scrolling_across_during_a_drag_takes_its_end_along() {
+    let h = harness();
+    h.viewer.set_continuous(false);
+    while h.density() * PAGE.0 < 1200.0 {
+        h.viewer.zoom_in();
+    }
+    h.viewer.capture_from(0, 100.0, 100.0);
+    h.viewer.capture_to(200.0, 200.0);
+    h.viewer.capture_scroll(-50.0 * h.density(), 0.0, false);
+    let (_, outlined, _) = h.screenshot_outline().expect("no outline");
+    assert!((outlined.width - 150.0).abs() < 0.01, "the outline is {outlined:?}");
+    assert_eq!(outlined.height, 100.0);
+}
+
+#[test]
 fn a_press_selects_text_until_the_mode_is_on() {
     let t = Tabs::new();
     t.open("a.pdf", 2);

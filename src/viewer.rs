@@ -2915,19 +2915,18 @@ impl Viewer {
     }
 
     /// Scrolls the view for the wheel turning by `delta_x`, `delta_y` while
-    /// a drag holds the pointer, and says how far down the pages moved.
-    fn scroll_under_drag(&self, delta_x: f32, delta_y: f32, shift: bool) -> f32 {
+    /// a drag holds the pointer, and says how far across and down it went.
+    fn scroll_under_drag(&self, delta_x: f32, delta_y: f32, shift: bool) -> (f32, f32) {
         let vertical = if shift { 0.0 } else { -delta_y };
         let horizontal = if shift { -delta_y } else { -delta_x };
-        let scrolled = self.scroll_view_by(vertical);
-        if !self.inner.borrow().continuous && horizontal != 0.0 {
-            {
-                let mut inner = self.inner.borrow_mut();
-                inner.paged_scroll_x += horizontal;
-            }
-            self.push_paged_offsets();
+        let down = self.scroll_view_by(vertical);
+        if self.inner.borrow().continuous || horizontal == 0.0 {
+            return (0.0, down);
         }
-        scrolled
+        let before = self.inner.borrow().paged_scroll_x;
+        self.inner.borrow_mut().paged_scroll_x += horizontal;
+        self.push_paged_offsets();
+        (self.inner.borrow().paged_scroll_x - before, down)
     }
 
     /// The reader pressed on `page` at `x`, `y` points from its corner to
@@ -2963,8 +2962,8 @@ impl Viewer {
     /// screenshot holds the pointer, so the view scrolls here and the drag
     /// goes on from where the pointer now is over the moved page.
     pub fn capture_scroll(&self, delta_x: f32, delta_y: f32, shift: bool) {
-        let scrolled = self.scroll_under_drag(delta_x, delta_y, shift);
-        if scrolled == 0.0 {
+        let (across, down) = self.scroll_under_drag(delta_x, delta_y, shift);
+        if (across, down) == (0.0, 0.0) {
             return;
         }
         {
@@ -2972,7 +2971,9 @@ impl Viewer {
             let Some(capture) = capture.as_mut() else {
                 return;
             };
-            capture.reach.1 += scrolled / page_density(&self.inner.borrow(), capture.page);
+            let density = page_density(&self.inner.borrow(), capture.page);
+            capture.reach.0 += across / density;
+            capture.reach.1 += down / density;
         }
         self.show_capture();
     }
@@ -3190,18 +3191,21 @@ impl Viewer {
         }
     }
 
-    /// The pages moved up by `scrolled` logical pixels under a still pointer,
-    /// so the drag is that much further down the page it began on.
-    fn drag_moved_by(&self, scrolled: f32) {
-        if scrolled == 0.0 {
+    /// The pages moved left by `across` and up by `down` logical pixels under
+    /// a still pointer, so the drag is that much further right and down the
+    /// page it began on.
+    fn drag_moved_by(&self, (across, down): (f32, f32)) {
+        if (across, down) == (0.0, 0.0) {
             return;
         }
         {
             let mut selection = self.selection.borrow_mut();
-            let Some((page, _, y)) = &mut selection.drag else {
+            let Some((page, x, y)) = &mut selection.drag else {
                 return;
             };
-            *y += scrolled / page_density(&self.inner.borrow(), *page);
+            let density = page_density(&self.inner.borrow(), *page);
+            *x += across / density;
+            *y += down / density;
         }
         self.follow_drag();
     }
@@ -3263,7 +3267,7 @@ impl Viewer {
             if scrolled == 0.0 {
                 viewer.drag_scroll.stop();
             }
-            viewer.drag_moved_by(scrolled);
+            viewer.drag_moved_by((0.0, scrolled));
         });
     }
 

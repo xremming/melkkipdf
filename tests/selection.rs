@@ -170,6 +170,28 @@ fn a_page_without_text_selects_nothing() {
     assert_eq!(h.viewer.selected_text(), None);
 }
 
+#[test]
+fn scrolling_across_during_a_drag_takes_its_end_along() {
+    let h = indexed(&[&["the cat sat"]]);
+    h.viewer.set_continuous(false);
+    while h.density() * 600.0 < 1200.0 {
+        h.viewer.zoom_in();
+    }
+    let (x, y) = at(0, 0);
+    h.viewer.select_from(0, x, y);
+    let (x, y) = after(0, 2);
+    h.viewer.select_to(0, x, y);
+    assert_eq!(h.selection(0), [area(0, 0, 3)]);
+    // Four characters' worth, with the wheel and with Shift held on it.
+    h.viewer.select_scroll(-14.0 * h.density(), 0.0, false);
+    assert_eq!(h.selection(0), [area(0, 0, 5)]);
+    h.viewer.select_scroll(0.0, -14.0 * h.density(), true);
+    assert_eq!(h.selection(0), [area(0, 0, 7)]);
+    // The page goes no further than its edge, and nor does the drag.
+    h.viewer.select_scroll(5000.0, 0.0, false);
+    assert_eq!(h.selection(0), [area(0, 0, 3)]);
+}
+
 fn press(t: &Tabs, key: impl Into<slint::SharedString> + Clone, control: bool) {
     let window = t.window.window();
     if control {
