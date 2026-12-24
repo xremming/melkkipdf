@@ -153,6 +153,7 @@ component FilterCheck inherits Rectangle {
     height: 22px;
     accessible-role: checkbox;
     accessible-label: root.label;
+    accessible-checkable: true;
     accessible-checked: root.checked;
     accessible-action-default => { root.toggled(); }
     box := Rectangle {
@@ -392,6 +393,8 @@ component ThumbView inherits Rectangle {
         background: white;
 
         Image {
+            // The row around the thumbnail names its page.
+            accessible-role: none;
             source: root.entry.image;
             width: 100%;
             height: 100%;
@@ -498,6 +501,9 @@ component Segment inherits Rectangle {
     // Shown while the pointer rests on the segment.
     in property <string> tip;
     in property <bool> active;
+    // Whether being active is something the segment can be, rather than it
+    // only firing when clicked.
+    in property <bool> checkable;
     in property <bool> divider;
     // Slint has no minimum-padding property, but an inner layout is the same
     // thing: its padding is part of the segment's minimum width, so this is the
@@ -505,6 +511,13 @@ component Segment inherits Rectangle {
     // the content in the extra space.
     in property <length> h-padding;
     callback clicked <=> touch.clicked;
+
+    accessible-role: button;
+    accessible-label: root.label == "" ? root.tip : root.label;
+    accessible-description: root.label == "" ? "" : root.tip;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
 
     // Recessed while selected (radio use) or held down (action use).
     background: (root.active || touch.pressed)
@@ -522,6 +535,7 @@ component Segment inherits Rectangle {
         if root.label == "": VerticalLayout {
             alignment: center;
             icon-image := Image {
+                accessible-role: none;
                 source: root.icon;
                 width: Toolbar.icon-size;
                 height: self.width;
@@ -531,6 +545,7 @@ component Segment inherits Rectangle {
         }
 
         if root.label != "": label-text := Text {
+            accessible-role: none;
             text: root.label;
             color: root.tint;
             font-size: 13px;
@@ -581,6 +596,7 @@ component SegmentedControl inherits Rectangle {
             icon: option;
             tip: root.tips[idx];
             active: idx == root.current;
+            checkable: root.current >= 0;
             divider: idx > 0;
             h-padding: root.segment-padding;
             clicked => {
@@ -591,6 +607,7 @@ component SegmentedControl inherits Rectangle {
             label: text;
             tip: root.tips[idx];
             active: idx == root.current;
+            checkable: root.current >= 0;
             divider: idx > 0;
             h-padding: root.segment-padding;
             clicked => {
@@ -681,6 +698,12 @@ component DocumentTab inherits Rectangle {
     callback dragged(length);
     callback dropped();
     callback drag-cancelled();
+
+    accessible-role: tab;
+    accessible-label: root.title;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
 
     // Tabs share the strip like a browser's: as wide as a title needs up to a
     // cap, then narrowing together as more open. No minimum, so a long row of
@@ -782,6 +805,9 @@ component DocumentTab inherits Rectangle {
                     height: 18px;
                     border-radius: 3px;
                     background: close-touch.has-hover ? #555555 : transparent;
+                    accessible-role: button;
+                    accessible-label: "Close \{root.title}";
+                    accessible-action-default => { root.close(); }
                     Path {
                         width: 8px;
                         height: 8px;
@@ -1477,10 +1503,14 @@ export component MainWindow inherits Window {
                             width: 28px;
                             height: 28px;
                             border-radius: 5px;
+                            accessible-role: button;
+                            accessible-label: "Open a PDF (O)";
+                            accessible-action-default => { open-button.clicked(); }
                             background: open-button.pressed
                                 ? #252525
                                 : (open-button.has-hover ? #3a3a3a : transparent);
                             Image {
+                                accessible-role: none;
                                 source: @image-url("icons/open.svg");
                                 width: Toolbar.icon-size;
                                 height: self.width;
@@ -1555,10 +1585,16 @@ export component MainWindow inherits Window {
                             width: 28px;
                             height: 28px;
                             border-radius: 5px;
+                            accessible-role: button;
+                            accessible-label: "Keyboard shortcuts (?)";
+                            accessible-checkable: true;
+                            accessible-checked: root.help-open;
+                            accessible-action-default => { help-toggle.clicked(); }
                             background: (root.help-open || help-toggle.pressed)
                                 ? #252525
                                 : (help-toggle.has-hover ? #3a3a3a : transparent);
                             Image {
+                                accessible-role: none;
                                 source: @image-url("icons/help.svg");
                                 width: Toolbar.icon-size;
                                 height: self.width;
@@ -1596,10 +1632,16 @@ export component MainWindow inherits Window {
                             border-width: 1px;
                             border-color: #5a5a5a;
                             border-radius: 5px;
+                            accessible-role: button;
+                            accessible-label: "Outline, thumbnails and images (T)";
+                            accessible-checkable: true;
+                            accessible-checked: root.sidebar-open;
+                            accessible-action-default => { sidebar-toggle.clicked(); }
                             background: (root.sidebar-open || sidebar-toggle.pressed)
                                 ? #252525
                                 : (sidebar-toggle.has-hover ? #505050 : #454545);
                             Image {
+                                accessible-role: none;
                                 source: @image-url("icons/menu.svg");
                                 width: Toolbar.icon-size;
                                 height: self.width;
@@ -1742,10 +1784,16 @@ export component MainWindow inherits Window {
                             border-width: 1px;
                             border-color: #5a5a5a;
                             border-radius: 5px;
+                            accessible-role: button;
+                            accessible-label: "Screenshot a page, or drag over part of one (Y)";
+                            accessible-checkable: true;
+                            accessible-checked: Screenshot.active;
+                            accessible-action-default => { screenshot-toggle.clicked(); }
                             background: (Screenshot.active || screenshot-toggle.pressed)
                                 ? #252525
                                 : (screenshot-toggle.has-hover ? #505050 : #454545);
                             Image {
+                                accessible-role: none;
                                 source: @image-url("icons/camera.svg");
                                 width: Toolbar.icon-size;
                                 height: self.width;
@@ -1772,10 +1820,16 @@ export component MainWindow inherits Window {
                             border-width: 1px;
                             border-color: #5a5a5a;
                             border-radius: 5px;
+                            accessible-role: button;
+                            accessible-label: "Search the text (/)";
+                            accessible-checkable: true;
+                            accessible-checked: root.search-open;
+                            accessible-action-default => { search-toggle.clicked(); }
                             background: (root.search-open || search-toggle.pressed)
                                 ? #252525
                                 : (search-toggle.has-hover ? #505050 : #454545);
                             Image {
+                                accessible-role: none;
                                 source: @image-url("icons/search.svg");
                                 width: Toolbar.icon-size;
                                 height: self.width;
@@ -1803,9 +1857,16 @@ export component MainWindow inherits Window {
                         // Tab bar.
                         HorizontalLayout {
                             height: 34px;
+                            accessible-role: tab-list;
                             Rectangle {
                                 background: root.sidebar-tab == 0 ? #3a3a3a : #2a2a2a;
+                                accessible-role: tab;
+                                accessible-label: "Outline";
+                                accessible-item-selectable: true;
+                                accessible-item-selected: root.sidebar-tab == 0;
+                                accessible-action-default => { root.sidebar-tab = 0; }
                                 Text {
+                                    accessible-role: none;
                                     text: "Outline";
                                     color: #dddddd;
                                     horizontal-alignment: center;
@@ -1819,7 +1880,13 @@ export component MainWindow inherits Window {
                             }
                             Rectangle {
                                 background: root.sidebar-tab == 1 ? #3a3a3a : #2a2a2a;
+                                accessible-role: tab;
+                                accessible-label: "Pages";
+                                accessible-item-selectable: true;
+                                accessible-item-selected: root.sidebar-tab == 1;
+                                accessible-action-default => { root.sidebar-tab = 1; }
                                 Text {
+                                    accessible-role: none;
                                     text: "Pages";
                                     color: #dddddd;
                                     horizontal-alignment: center;
@@ -1833,7 +1900,13 @@ export component MainWindow inherits Window {
                             }
                             Rectangle {
                                 background: root.sidebar-tab == 2 ? #3a3a3a : #2a2a2a;
+                                accessible-role: tab;
+                                accessible-label: "Images";
+                                accessible-item-selectable: true;
+                                accessible-item-selected: root.sidebar-tab == 2;
+                                accessible-action-default => { root.sidebar-tab = 2; }
                                 Text {
+                                    accessible-role: none;
                                     text: "Images";
                                     color: #dddddd;
                                     horizontal-alignment: center;
@@ -1859,6 +1932,16 @@ export component MainWindow inherits Window {
                                 height: 26px;
                                 background: outline-touch.has-hover ? #383838
                                     : (root.outline-marks[idx] ? #303030 : transparent);
+                                accessible-role: list-item;
+                                accessible-label: item.title;
+                                accessible-enabled: item.page >= 0;
+                                accessible-item-selectable: item.page >= 0;
+                                accessible-item-selected: root.outline-marks[idx];
+                                accessible-action-default => {
+                                    if (item.page >= 0) {
+                                        outline-touch.clicked();
+                                    }
+                                }
                                 // A heading the pages shown belong to, marked
                                 // by a bar at its indent so it reads at its own
                                 // level of the outline.
@@ -1874,6 +1957,7 @@ export component MainWindow inherits Window {
                                     padding-left: 8px + item.depth * 14px;
                                     padding-right: 8px;
                                     Text {
+                                        accessible-role: none;
                                         text: item.title;
                                         color: root.outline-marks[idx] ? #ffffff
                                             : (item.page >= 0 ? #cccccc : #808080);
@@ -1895,6 +1979,9 @@ export component MainWindow inherits Window {
                             for entry[idx] in root.thumb-rows: Rectangle {
                                 height: 160px;
                                 background: thumb-touch.has-hover ? #333333 : transparent;
+                                accessible-role: list-item;
+                                accessible-label: (entry.has-right ? "Pages " : "Page ") + thumb-pages.text;
+                                accessible-action-default => { thumb-touch.clicked(); }
                                 VerticalLayout {
                                     padding-top: 6px;
                                     spacing: 2px;
@@ -1908,7 +1995,8 @@ export component MainWindow inherits Window {
                                             entry: entry.right;
                                         }
                                     }
-                                    Text {
+                                    thumb-pages := Text {
+                                        accessible-role: none;
                                         text: entry.has-right
                                             ? "\{entry.left.page + 1}–\{entry.right.page + 1}"
                                             : "\{entry.left.page + 1}";
@@ -2005,6 +2093,9 @@ export component MainWindow inherits Window {
                                                 vertical-alignment: center;
                                             }
                                             if item.heading == 1: heading-touch := TouchArea {
+                                                accessible-role: button;
+                                                accessible-label: "Go to page \{item.page + 1}";
+                                                accessible-action-default => { self.clicked(); }
                                                 clicked => {
                                                     root.go-to-page-index(item.page);
                                                 }
@@ -2012,12 +2103,19 @@ export component MainWindow inherits Window {
                                         }
                                         Rectangle {
                                             background: image-touch.has-hover ? #333333 : transparent;
+                                            accessible-role: list-item;
+                                            accessible-label: item.repeats == 0
+                                                ? "Image on page \{item.page + 1}, \{image-size.text}"
+                                                : "Image, \{image-size.text}";
+                                            accessible-description: "Copies the image";
+                                            accessible-action-default => { image-touch.clicked(); }
                                             VerticalLayout {
                                                 padding-top: 6px;
                                                 spacing: 4px;
                                                 Rectangle {
                                                     height: 120px;
                                                     Image {
+                                                        accessible-role: none;
                                                         source: item.preview;
                                                         width: min(parent.width - 20px, 160px);
                                                         height: 120px;
@@ -2031,7 +2129,8 @@ export component MainWindow inherits Window {
                                                         indeterminate: true;
                                                     }
                                                 }
-                                                Text {
+                                                image-size := Text {
+                                                    accessible-role: none;
                                                     text: item.repeats == 0
                                                         ? "\{item.width} × \{item.height}"
                                                         : (item.pages > 1
@@ -2240,6 +2339,9 @@ export component MainWindow inherits Window {
                                 // and on the page being read.
                                 height: root.edge-height - 1px + (flag-touch.has-hover || flag.page == root.current-page - 1 ? 16px : 11px);
                                 animate height { duration: 80ms; }
+                                accessible-role: button;
+                                accessible-label: "Bookmark, \{flag.label}";
+                                accessible-action-default => { flag-touch.clicked(); }
                                 // The flag itself: a rectangle down to
                                 // its shaped end, and the end as a path
                                 // (see `flag-end`).
@@ -2472,6 +2574,7 @@ export component MainWindow inherits Window {
                                         : (mode-touch.has-hover ? #404040 : transparent);
                                     accessible-role: button;
                                     accessible-label: mode;
+                                    accessible-checkable: true;
                                     accessible-checked: root.search-mode == index;
                                     accessible-action-default => {
                                         root.set-search-mode(index);
@@ -2524,7 +2627,9 @@ export component MainWindow inherits Window {
                                     border-radius: 3px;
                                     accessible-role: list-item;
                                     accessible-label: result.before + result.found + result.after;
+                                    accessible-item-selectable: true;
                                     accessible-item-selected: index == root.search-current;
+                                    accessible-action-default => { result-touch.clicked(); }
                                     background: index == root.search-current
                                         ? #3a4a60
                                         : (result-touch.has-hover ? #333333 : transparent);
