@@ -28,7 +28,7 @@ use crate::render::{
 };
 use crate::screenshot::{CLICK_PX, Capture};
 use crate::search::{self, Area, Hit, PageText, Snippet};
-use crate::selection::{TextPos, Unit};
+use crate::selection::{End, TextPos, Unit};
 use crate::semantic::{self, Vectorizer, Vectors};
 use crate::{
     Highlight, ImageRow, MainWindow, PageEntry, PageLayout, PageRow, Screenshot, SearchResult,
@@ -662,7 +662,7 @@ enum Overlay {
 struct SelectionState {
     /// The anchor and the focus: where the press was and where the drag has
     /// reached, in either order.
-    range: Option<(TextPos, TextPos)>,
+    range: Option<(End, End)>,
     /// What the selection grows by, from how many times the reader clicked.
     unit: Unit,
     /// While a drag goes on, the page it began on and the last point it
@@ -2875,10 +2875,11 @@ impl Viewer {
 
     /// Starts a selection at `x`, `y` points from the corner of `page`.
     fn start_selection(&self, page: usize, x: f32, y: f32) {
-        let Some(position) = self.resolve(page, x, y) else {
+        let Some(end) = self.resolve(page, x, y) else {
             self.clear_selection();
             return;
         };
+        let position = end.caret;
         let now = Instant::now();
         {
             let mut selection = self.selection.borrow_mut();
@@ -2890,7 +2891,7 @@ impl Viewer {
             selection.clicks = if again { selection.clicks + 1 } else { 1 };
             selection.unit = Unit::from_clicks(selection.clicks);
             selection.last_press = Some((now, position));
-            selection.range = Some((position, position));
+            selection.range = Some((end, end));
             selection.drag = Some((page, x, y));
         }
         self.show_selection();
@@ -3127,10 +3128,11 @@ impl Viewer {
             let mut selection = self.selection.borrow_mut();
             selection.unit = Unit::Char;
             selection.drag = None;
-            selection.range = Some((
-                TextPos { page: 0, byte: 0 },
-                TextPos { page: last, byte: search.index[last].len() },
-            ));
+            let end = |page: usize, byte: usize| {
+                let place = TextPos { page, byte };
+                End { caret: place, character: place }
+            };
+            selection.range = Some((end(0, 0), end(last, search.index[last].len())));
         }
         self.drag_scroll.stop();
         self.show_selection();
@@ -3158,25 +3160,20 @@ impl Viewer {
     fn bounds(&self, index: &[PageText]) -> Option<(TextPos, TextPos)> {
         let selection = self.selection.borrow();
         let (anchor, focus) = selection.range?;
-        let (mut start, mut end) = if anchor <= focus { (anchor, focus) } else { (focus, anchor) };
-        if index.len() <= end.page {
+        if index.len() <= anchor.caret.page.max(focus.caret.page) {
             return None;
         }
-        let grow = |text: &PageText, byte: usize| match selection.unit {
-            Unit::Char => (byte, byte),
-            Unit::Word => text.word_at(byte),
-            Unit::Line => text.line_at(byte),
+        let reach = |end: End| {
+            let TextPos { page, byte } = end.character;
+            let (from, to) = match selection.unit {
+                Unit::Char => return (end.caret, end.caret),
+                Unit::Word => index[page].word_at(byte),
+                Unit::Line => index[page].line_at(byte),
+            };
+            (TextPos { page, byte: from }, TextPos { page, byte: to })
         };
-        start.byte = grow(&index[start.page], start.byte).0;
-        // The focus of a drag sits just past what it reached, so the unit
-        // it ends in is the one the character before it is in, unless the
-        // selection is empty. That character may take more than one byte.
-        let last = if end > start {
-            index[end.page].text.floor_char_boundary(end.byte.saturating_sub(1))
-        } else {
-            end.byte
-        };
-        end.byte = grow(&index[end.page], last).1.max(end.byte);
+        let (anchor, focus) = (reach(anchor), reach(focus));
+        let (start, end) = (anchor.0.min(focus.0), anchor.1.max(focus.1));
         (start < end).then_some((start, end))
     }
 
@@ -3214,7 +3211,7 @@ impl Viewer {
     /// or the nearest place when the point is off that page: on the page
     /// under it, or the nearest page, and on the nearest line there. `None`
     /// when that page has no text, or none indexed yet.
-    fn resolve(&self, page: usize, x: f32, y: f32) -> Option<TextPos> {
+    fn resolve(&self, page: usize, x: f32, y: f32) -> Option<End> {
         let inner = self.inner.borrow();
         let search = self.search.borrow();
         let &(width, height) = inner.pages_pt.get(page)?;
@@ -3234,8 +3231,11 @@ impl Viewer {
                 ((doc_y - target_y) / density).clamp(0.0, height),
             )
         };
-        let byte = search.index.get(page)?.position_at(x, y)?;
-        Some(TextPos { page, byte })
+        let (caret, character) = search.index.get(page)?.position_at(x, y)?;
+        Some(End {
+            caret: TextPos { page, byte: caret },
+            character: TextPos { page, byte: character },
+        })
     }
 
     /// Moves the focus to where the drag is now.

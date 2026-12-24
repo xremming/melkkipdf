@@ -22,6 +22,18 @@ pub struct TextPos {
     pub byte: usize,
 }
 
+/// An end of a selection, from a point on the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct End {
+    /// The place between two characters nearest to the point.
+    pub caret: TextPos,
+    /// Where the character the point is on starts, which may be the one
+    /// before the caret or the one after. Selecting by the word or the line
+    /// takes the one this character is in: at the end of a word the caret
+    /// alone does not say whether the word or the space after it was meant.
+    pub character: TextPos,
+}
+
 /// What a selection is made of, from how many times the reader clicked: one
 /// click selects by the character, two by the word, three by the line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,8 +109,9 @@ impl PageText {
     /// note beside upright text, the nearest wins. On that line the point
     /// falls before or after the nearest glyph, whichever half of it the
     /// point is on, and a point past the line's end is the end of the line.
-    /// Before is on the right where the text runs from right to left.
-    pub fn position_at(&self, x: f32, y: f32) -> Option<usize> {
+    /// Before is on the right where the text runs from right to left. Comes
+    /// with where the character of that glyph starts.
+    pub fn position_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         struct Nearest<'a> {
             line: &'a Line,
             glyphs: std::ops::Range<usize>,
@@ -149,7 +162,18 @@ impl PageText {
         } else {
             self.glyph_end(glyph)
         };
-        Some(byte.min(self.text.len()))
+        // Whitespace that added nothing to the text has no character of its
+        // own there, so it goes with the one before it on the line, or after
+        // it at the line's start.
+        let has_text = |&glyph: &usize| {
+            self.glyph_of_byte.get(self.byte_of_glyph[glyph] as usize) == Some(&(glyph as u32))
+        };
+        let character = (glyphs.start..=glyph)
+            .rev()
+            .find(has_text)
+            .or_else(|| (glyph..glyphs.end).find(has_text))
+            .map_or(byte, |glyph| self.byte_of_glyph[glyph] as usize);
+        Some((byte.min(self.text.len()), character.min(self.text.len())))
     }
 
     /// The word around `byte`: the run of text without spaces it is in, or
@@ -214,23 +238,28 @@ mod tests {
         builder.finish()
     }
 
+    /// The place in the text a point on `page` goes to.
+    fn caret(page: &PageText, x: f32, y: f32) -> Option<usize> {
+        page.position_at(x, y).map(|(caret, _)| caret)
+    }
+
     #[test]
     fn a_point_on_a_glyph_falls_on_its_nearer_side() {
         let page = page(&["abc"]);
-        assert_eq!(page.position_at(1.0, 5.0), Some(0));
-        assert_eq!(page.position_at(4.0, 5.0), Some(1));
-        assert_eq!(page.position_at(11.0, 5.0), Some(2));
-        assert_eq!(page.position_at(14.0, 5.0), Some(3));
+        assert_eq!(caret(&page, 1.0, 5.0), Some(0));
+        assert_eq!(caret(&page, 4.0, 5.0), Some(1));
+        assert_eq!(caret(&page, 11.0, 5.0), Some(2));
+        assert_eq!(caret(&page, 14.0, 5.0), Some(3));
     }
 
     #[test]
     fn a_point_past_a_line_goes_to_its_ends() {
         let page = page(&["abc", "def"]);
-        assert_eq!(page.position_at(-50.0, 5.0), Some(0));
-        assert_eq!(page.position_at(500.0, 5.0), Some(3));
+        assert_eq!(caret(&page, -50.0, 5.0), Some(0));
+        assert_eq!(caret(&page, 500.0, 5.0), Some(3));
         // The end of the first line, not the space between the lines.
-        assert_eq!(page.position_at(500.0, 25.0), Some(7));
-        assert_eq!(page.position_at(-50.0, 25.0), Some(4));
+        assert_eq!(caret(&page, 500.0, 25.0), Some(7));
+        assert_eq!(caret(&page, -50.0, 25.0), Some(4));
     }
 
     #[test]
@@ -240,22 +269,35 @@ mod tests {
             assert_eq!(page.len(), 3, "{lines:?}");
             for line in 0..lines.len() {
                 for x in 15..40 {
-                    let position = page.position_at(x as f32, line as f32 * 20.0 + 5.0);
+                    let position = caret(&page, x as f32, line as f32 * 20.0 + 5.0);
                     assert_eq!(position, Some(3), "{lines:?} at {x} on line {line}");
                 }
             }
         }
         // Whitespace is all some pages have.
-        assert_eq!(page(&["   "]).position_at(8.0, 5.0), Some(0));
+        assert_eq!(caret(&page(&["   "]), 8.0, 5.0), Some(0));
+    }
+
+    #[test]
+    fn a_point_is_on_a_character_whichever_half_it_is_on() {
+        let on = |page: &PageText, x: f32, y: f32| page.position_at(x, y).map(|(_, on)| on);
+        let page = page(&["ab  c  ", " de"]);
+        for (column, character) in [(0, 0), (1, 1), (2, 2), (3, 2), (4, 3), (5, 3), (6, 3)] {
+            let x = column as f32 * 5.0;
+            assert_eq!(on(&page, x + 1.0, 5.0), Some(character), "left of column {column}");
+            assert_eq!(on(&page, x + 4.0, 5.0), Some(character), "right of column {column}");
+        }
+        assert_eq!(on(&page, 500.0, 5.0), Some(3));
+        assert_eq!(on(&page, 1.0, 25.0), Some(5));
     }
 
     #[test]
     fn a_point_between_lines_goes_to_the_nearer_one() {
         let page = page(&["abc", "def"]);
-        assert_eq!(page.position_at(0.0, 12.0), Some(0));
-        assert_eq!(page.position_at(0.0, 18.0), Some(4));
-        assert_eq!(page.position_at(0.0, -100.0), Some(0));
-        assert_eq!(page.position_at(0.0, 100.0), Some(4));
+        assert_eq!(caret(&page, 0.0, 12.0), Some(0));
+        assert_eq!(caret(&page, 0.0, 18.0), Some(4));
+        assert_eq!(caret(&page, 0.0, -100.0), Some(0));
+        assert_eq!(caret(&page, 0.0, 100.0), Some(4));
     }
 
     #[test]
@@ -272,10 +314,10 @@ mod tests {
         let page = builder.finish();
         // Level with the second right-hand line, where the left column has
         // nothing, even though the left column's line is nearer in all.
-        assert_eq!(page.position_at(40.0, 25.0), Some(4));
+        assert_eq!(caret(&page, 40.0, 25.0), Some(4));
         // Level with both, the nearer column wins.
-        assert_eq!(page.position_at(10.0, 5.0), Some(1));
-        assert_eq!(page.position_at(90.0, 5.0), Some(2));
+        assert_eq!(caret(&page, 10.0, 5.0), Some(1));
+        assert_eq!(caret(&page, 90.0, 5.0), Some(2));
     }
 
     /// A page with one line of `glyphs`, each 5pt wide from the given column.
@@ -294,7 +336,7 @@ mod tests {
         (0..columns)
             .map(|column| {
                 let x = column as f32 * 5.0;
-                let at = |x: f32| page.position_at(x, 5.0).expect("the page has text");
+                let at = |x: f32| caret(page, x, 5.0).expect("the page has text");
                 (at(x + 1.0), at(x + 4.0))
             })
             .collect()
@@ -303,8 +345,8 @@ mod tests {
     #[test]
     fn text_from_right_to_left_begins_on_the_right() {
         let page = placed(&[('ש', 3), ('ל', 2), ('ו', 1), ('ם', 0)]);
-        assert_eq!(page.position_at(50.0, 5.0), Some(0));
-        assert_eq!(page.position_at(-50.0, 5.0), Some(8));
+        assert_eq!(caret(&page, 50.0, 5.0), Some(0));
+        assert_eq!(caret(&page, -50.0, 5.0), Some(8));
         assert_eq!(halves(&page, 4), [(8, 6), (6, 4), (4, 2), (2, 0)]);
         // A single letter has only itself to go by.
         assert_eq!(halves(&placed(&[('ש', 0)]), 1), [(2, 0)]);
@@ -333,8 +375,8 @@ mod tests {
 
     #[test]
     fn a_page_without_text_has_no_position() {
-        assert_eq!(page(&[]).position_at(0.0, 0.0), None);
-        assert_eq!(page(&[""]).position_at(0.0, 0.0), None);
+        assert_eq!(caret(&page(&[]), 0.0, 0.0), None);
+        assert_eq!(caret(&page(&[""]), 0.0, 0.0), None);
     }
 
     #[test]
@@ -367,7 +409,7 @@ mod tests {
         assert_eq!(page.line_at(12), (10, 18));
         // The space is off the end of the line's text, so a point on it goes
         // to that end, and the word there is the line's last.
-        assert_eq!(page.position_at(47.0, 5.0), Some(9));
+        assert_eq!(caret(&page, 47.0, 5.0), Some(9));
         assert_eq!(page.word_at(9), (4, 9));
     }
 

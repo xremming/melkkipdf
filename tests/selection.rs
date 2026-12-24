@@ -92,6 +92,37 @@ fn a_second_click_selects_the_word_and_a_third_the_line() {
 }
 
 #[test]
+fn a_double_click_selects_the_word_from_either_half_of_its_letters() {
+    // The last letter's right half is as near to the space after it, and at
+    // the end of a line to the line break.
+    let h = indexed(&[&["the cat sat", "on the mat"]]);
+    for (line, column, word) in [(0, 4, "cat"), (0, 6, "cat"), (0, 10, "sat"), (1, 9, "mat")] {
+        for (x, y) in [at(line, column), after(line, column)] {
+            // A click elsewhere first, so that none of these is a third.
+            drag(&h, 0, at(0, 0), at(0, 0));
+            drag(&h, 0, (x, y), (x, y));
+            drag(&h, 0, (x, y), (x, y));
+            assert_eq!(h.viewer.selected_text().as_deref(), Some(word), "at {x}, {y}");
+        }
+    }
+    // The space itself is still selected by a double click on it.
+    let (x, y) = after(0, 3);
+    drag(&h, 0, (x, y), (x, y));
+    drag(&h, 0, (x, y), (x, y));
+    assert_eq!(h.selection(0), [area(0, 3, 1)]);
+}
+
+#[test]
+fn dragging_back_by_the_word_keeps_the_word_it_began_on() {
+    let h = indexed(&[&["the cat sat"]]);
+    // On the left half of the 'c', whose nearest place is before the word.
+    let (x, y) = at(0, 4);
+    drag(&h, 0, (x, y), (x, y));
+    drag(&h, 0, (x, y), after(0, 2));
+    assert_eq!(h.viewer.selected_text().as_deref(), Some("the cat"));
+}
+
+#[test]
 fn dragging_by_the_word_takes_in_whole_words() {
     let h = indexed(&[&["the cat sat", "on the mat"]]);
     let (x, y) = at(0, 5);
