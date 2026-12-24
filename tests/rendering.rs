@@ -2,7 +2,8 @@
 #![cfg(feature = "testing")]
 
 use melkkipdf::Spread;
-use melkkipdf::testing::Harness;
+use melkkipdf::testing::{Harness, Tabs};
+use slint::ComponentHandle;
 
 #[test]
 fn scrolling_requests_visible_rows_top_first() {
@@ -298,5 +299,37 @@ fn changing_the_spread_renders_the_page_shown() {
             requests.iter().all(|page| (15..45).contains(page)),
             "{from:?} to {to:?}: asked for pages out of sight: {requests:?}"
         );
+    }
+}
+
+#[test]
+fn a_display_of_another_scale_renders_the_pages_for_it() {
+    let pump = || {
+        for _ in 0..12 {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        }
+    };
+    for continuous in [true, false] {
+        let t = Tabs::new();
+        t.open("a.pdf", 20);
+        t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+        t.window.show().unwrap();
+        pump();
+        t.viewer(0).set_continuous(continuous);
+        // A zoom of the reader's own, which no fit renders the view for.
+        t.viewer(0).zoom_in();
+        pump();
+        let scale = t.viewer(0).page_render_scale(0);
+        let _ = t.take_render_requests();
+
+        // The window keeps its size in logical pixels on the other display.
+        t.window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+        pump();
+        assert_eq!(t.viewer(0).page_render_scale(0), scale * 2.0);
+        assert!(t.take_render_requests().contains(&0), "the page was not rendered again");
+        assert_eq!(t.window.get_device_pixel(), 0.5);
     }
 }

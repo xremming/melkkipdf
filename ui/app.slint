@@ -1205,6 +1205,10 @@ export component MainWindow inherits Window {
     property <length> view-h: content.height;
     changed view-w => { root.viewport-resized(root.view-w, root.view-h); }
     changed view-h => { root.viewport-resized(root.view-w, root.view-h); }
+    // Moving to a display of another scale keeps the size in logical pixels,
+    // so a pixel of the display is watched as well.
+    property <length> view-pixel: 1phx;
+    changed view-pixel => { root.viewport-resized(root.view-w, root.view-h); }
 
     // Whether the cursor is in a text field, for macOS to be told (see
     // `text_input_changed` in macos.rs).
