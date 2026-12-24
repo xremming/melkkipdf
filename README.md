@@ -119,7 +119,8 @@ and about 500 MB. `mise run test:model` runs the tests that need it.
 ## Keyboard shortcuts
 
 Laid out as in Vim and zathura, so the viewer reads well from the keyboard
-alone. Ctrl is ⌘ on macOS.
+alone. Ctrl is ⌘ on macOS, except in Ctrl+Tab and Ctrl+Shift+Tab, which are
+the same there, as ⌘+Tab switches between applications.
 
 | Keys                                   | Action                                        |
 | -------------------------------------- | --------------------------------------------- |
