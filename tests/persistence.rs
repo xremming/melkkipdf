@@ -202,6 +202,52 @@ fn going_through_the_tabs_leaves_the_settings_to_the_autosave() {
 }
 
 #[test]
+fn a_document_opens_as_another_viewer_has_left_it_since() {
+    let directory = Scratch::new("two-viewers");
+    let settings = directory.join("documents.json");
+    let paths = ["a.pdf", "b.pdf", "c.pdf"].map(|name| directory.join(name));
+    for path in &paths {
+        write_pdf(path, 6);
+    }
+    let [a, b, c] = &paths;
+    {
+        let run = run_with(&settings);
+        run.open_file(a);
+        run.open_file(b);
+        run.save();
+    }
+
+    // To the first, a.pdf is a tab it has yet to show, and c.pdf unheard of.
+    let first = run_with(&settings);
+    first.restore();
+    assert_eq!(first.loaded(), [false, true]);
+    {
+        let second = run_with(&settings);
+        for path in [a, c] {
+            second.open_file(path);
+            second.window.invoke_go_to_page("4".into());
+            second.window.invoke_toggle_bookmark();
+        }
+        second.save();
+    }
+
+    first.window.invoke_select_tab(0);
+    first.finish_loading();
+    assert_eq!(first.window.get_current_page(), 4);
+    assert_eq!(first.flags().len(), 1);
+    first.open_file(c);
+    assert_eq!(first.window.get_current_page(), 4);
+    assert_eq!(first.flags().len(), 1);
+    first.save();
+    drop(first);
+
+    let run = run_with(&settings);
+    run.open_file(a);
+    assert_eq!(run.window.get_current_page(), 4);
+    assert_eq!(run.flags().len(), 1);
+}
+
+#[test]
 fn opening_a_restored_document_shows_and_loads_its_tab() {
     let directory = Scratch::new("restored-again");
     let settings = directory.join("documents.json");

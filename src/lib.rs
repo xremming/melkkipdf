@@ -316,6 +316,7 @@ impl App {
             return;
         }
 
+        self.store.borrow_mut().refresh(&canonical);
         let index = self.add_waiting_tab(canonical, tab_title(&path));
         // The tab comes back at its place even if reading the document takes the
         // viewer down, unless that happens before this is done.
@@ -766,6 +767,7 @@ impl App {
                 window.set_search_mode(mode.index());
             }
             if let Some(path) = waiting {
+                self.store.borrow_mut().refresh(&path);
                 self.load(index, path);
             }
             return;

@@ -250,10 +250,13 @@ impl Changes {
 /// The thread that writes the settings, a save at a time in the order they
 /// were asked for. It ends with the store.
 struct Saver {
+    file: PathBuf,
     saves: Sender<Save>,
     outcomes: Receiver<Outcome>,
     /// How many saves were asked for whose outcome has not been heard.
     pending: usize,
+    /// The documents those saves change.
+    writing: HashSet<PathBuf>,
 }
 
 /// How one or more saves went.
@@ -280,6 +283,7 @@ impl Saver {
     fn spawn(file: PathBuf) -> Self {
         let (saves, asked) = mpsc::channel::<Save>();
         let (reports, outcomes) = mpsc::channel();
+        let target = file.clone();
         thread::spawn(move || {
             while let Ok(mut save) = asked.recv() {
                 // The newest has all that is in the ones before it, so those
@@ -290,7 +294,7 @@ impl Saver {
                     save.changes.add(older.changes);
                     saves += 1;
                 }
-                let failed = match save.write(&file) {
+                let failed = match save.write(&target) {
                     Ok(true) => None,
                     // The store finds the thread gone and stops saving.
                     Ok(false) => return,
@@ -303,7 +307,7 @@ impl Saver {
                 let _ = reports.send(Outcome { saves, failed });
             }
         });
-        Self { saves, outcomes, pending: 0 }
+        Self { file, saves, outcomes, pending: 0, writing: HashSet::new() }
     }
 }
 
@@ -372,6 +376,27 @@ impl Store {
         store.reading = Reading::open(&file.with_extension("json.reading"));
         store.saver = Some(Saver::spawn(file));
         store
+    }
+
+    /// Takes in what the file says of the document at `path`, which is about to
+    /// be opened here. Another viewer may have had it open since the file was
+    /// loaded, and its view and flags would otherwise be missing here, and the
+    /// view written over by the next save.
+    pub fn refresh(&mut self, path: &Path) {
+        self.flush(Duration::ZERO);
+        let Some(saver) = &self.saver else {
+            return;
+        };
+        // What is still to be written is newer than what the file says. That
+        // goes by document, as opening several at once saves in between.
+        if saver.writing.contains(path) || self.changes.documents.contains_key(path) {
+            return;
+        }
+        if let Ok(Contents::State(state)) = read(&saver.file)
+            && let Some(entry) = state.documents.into_iter().find(|entry| entry.path == path)
+        {
+            self.documents.insert(entry.path.clone(), entry);
+        }
     }
 
     /// The settings remembered for the document at `path`, if any.
@@ -537,6 +562,9 @@ impl Store {
             match saver.outcomes.recv_timeout(limit.saturating_sub(started.elapsed())) {
                 Ok(outcome) => {
                     saver.pending -= outcome.saves;
+                    if saver.pending == 0 {
+                        saver.writing.clear();
+                    }
                     self.changes.add(outcome.failed.unwrap_or_default());
                 }
                 Err(RecvTimeoutError::Timeout) => return false,
@@ -555,6 +583,7 @@ impl Store {
         let Some(saver) = &mut self.saver else {
             return;
         };
+        saver.writing.extend(changes.documents.keys().cloned());
         let save = Save {
             documents: self.documents.clone(),
             session: self.session.clone(),
@@ -1352,6 +1381,34 @@ mod tests {
         assert!(started.elapsed() < LOCK_TIMEOUT / 2, "closing waited for the lock");
         // The directory goes with the test, so nothing may write to it later.
         assert!(store.flush(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_document_is_refreshed_while_others_are_being_saved() {
+        let directory = scratch("refreshed");
+        let file = directory.join("documents.json");
+        let [a, b] = ["/docs/a.pdf", "/docs/b.pdf"].map(Path::new);
+        let mut store = Store::load(file.clone());
+        let mut other = Store::load(file.clone());
+        other.toggle_bookmark(a, 3);
+        other.toggle_bookmark(b, 3);
+        other.save_now();
+
+        // The lock keeps the save of the one under way.
+        let lock = lock_beside(&file).unwrap();
+        store.toggle_bookmark(a, 5);
+        store.save();
+        store.refresh(a);
+        store.refresh(b);
+        assert_eq!(pages(&store, a), [5]);
+        assert_eq!(pages(&store, b), [3]);
+        drop(lock);
+
+        // Once saved, the file has the changes of both.
+        store.flush(Duration::from_secs(30));
+        store.save_now();
+        store.refresh(a);
+        assert_eq!(pages(&store, a), [3, 5]);
     }
 
     #[test]
