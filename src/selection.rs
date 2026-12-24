@@ -190,6 +190,22 @@ mod tests {
     }
 
     #[test]
+    fn a_point_on_the_whitespace_a_page_ends_with_goes_to_its_end() {
+        for lines in [&["abc  "][..], &["abc   "], &["abc ", "  "], &["abc", "  "]] {
+            let page = page(lines);
+            assert_eq!(page.len(), 3, "{lines:?}");
+            for line in 0..lines.len() {
+                for x in 15..40 {
+                    let position = page.position_at(x as f32, line as f32 * 20.0 + 5.0);
+                    assert_eq!(position, Some(3), "{lines:?} at {x} on line {line}");
+                }
+            }
+        }
+        // Whitespace is all some pages have.
+        assert_eq!(page(&["   "]).position_at(8.0, 5.0), Some(0));
+    }
+
+    #[test]
     fn a_point_between_lines_goes_to_the_nearer_one() {
         let page = page(&["abc", "def"]);
         assert_eq!(page.position_at(0.0, 12.0), Some(0));

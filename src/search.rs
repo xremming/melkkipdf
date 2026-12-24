@@ -161,6 +161,13 @@ impl PageTextBuilder {
         if self.page.text.ends_with(' ') {
             self.page.text.pop();
             self.page.glyph_of_byte.pop();
+            // Whitespace after that space added nothing to `text`, so its
+            // glyphs start just past the space, which is now past the end.
+            let end = self.page.text.len() as u32;
+            for start in self.page.byte_of_glyph.iter_mut().rev().take_while(|start| **start > end)
+            {
+                *start = end;
+            }
         }
         if self.page.folded.ends_with(' ') {
             self.page.folded.pop();
