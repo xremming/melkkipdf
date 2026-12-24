@@ -15,12 +15,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ImageFilters, ViewSettings};
 
-/// Bumped whenever the file's layout changes incompatibly, so an old build
-/// never misreads a newer file as its own, nor overwrites it. Version 2 added
-/// bookmarks, which a version 1 build would silently drop on its next save.
-const VERSION: u32 = 2;
-/// The oldest layout that still reads as the current one: version 1 only
-/// lacks bookmarks, which default to none.
+/// Bumped whenever a release changes the file's layout or adds to it, so an
+/// old build never misreads a newer file as its own, nor overwrites it without
+/// what it does not know. Version 2 added bookmarks, and version 3 the shapes
+/// of their flags and the image filters.
+const VERSION: u32 = 3;
+/// The oldest layout that still reads as the current one: the earlier versions
+/// only lack what was added since, all of which has a default.
 const OLDEST_READABLE: u32 = 1;
 /// How many documents are remembered. The least recently opened are dropped
 /// first, so the file cannot grow without bound.
@@ -617,6 +618,23 @@ mod tests {
         assert_eq!(store.document(Path::new("/docs/a.pdf")), Some(custom()));
         assert_eq!(store.bookmarks(Path::new("/docs/a.pdf")), Vec::new());
         assert!(!directory.join("documents.json.bak").exists());
+    }
+
+    #[test]
+    fn builds_that_would_drop_shapes_and_filters_leave_the_file_alone() {
+        let directory = scratch("newer");
+        let file = directory.join("documents.json");
+        let mut store = Store::load(file.clone());
+        store.toggle_bookmark(Path::new("/docs/a.pdf"), 3);
+        store.save().unwrap();
+
+        // Version 2 is what the builds without shapes or filters write, and
+        // the newest version they take for their own.
+        let contents: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(contents["documents"][0]["bookmarks"][0]["shape"].is_string());
+        assert!(contents["image_filters"].is_object());
+        assert!(contents["version"].as_u64().unwrap() > 2);
     }
 
     #[test]
