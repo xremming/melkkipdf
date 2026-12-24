@@ -51,6 +51,37 @@ fn idle_prefetches_neighbors_at_lower_priority() {
 }
 
 #[test]
+fn a_jump_that_moves_nothing_still_asks_for_every_page_on_screen() {
+    let h = Harness::uniform(8, 960.0, 540.0);
+    h.viewport(1000.0, 1000.0);
+    while h.density() * 540.0 * 8.0 > 900.0 {
+        h.viewer.zoom_out();
+    }
+    type Jump = (&'static str, fn(&Harness));
+    let jumps: [Jump; 4] = [
+        ("Page Down", |h| h.viewer.nav_page(1)),
+        ("page 3", |h| h.viewer.go_to_page("3")),
+        ("End", |h| h.viewer.nav_end()),
+        ("Home", |h| h.viewer.nav_home()),
+    ];
+    for (name, jump) in jumps {
+        let _ = h.take_render_requests_full();
+        jump(&h);
+        assert_eq!(h.scroll_y(), 0.0, "{name} moved the view");
+        // The worker drops what an earlier generation asked for.
+        let requests = h.take_render_requests_full();
+        let newest = requests.iter().map(|(_, generation, _)| *generation).max();
+        let mut pages: Vec<i32> = requests
+            .iter()
+            .filter(|(_, generation, _)| Some(*generation) == newest)
+            .map(|(page, ..)| *page)
+            .collect();
+        pages.sort();
+        assert_eq!(pages, [0, 1, 2, 3, 4, 5, 6, 7], "after {name}");
+    }
+}
+
+#[test]
 fn paged_mode_prefetches_neighbors() {
     let h = Harness::uniform(100, 600.0, 800.0);
     h.viewport(1000.0, 900.0);

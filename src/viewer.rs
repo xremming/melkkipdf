@@ -66,8 +66,8 @@ pub struct ViewSettings {
     /// Only meaningful with [`FitMode::Free`]; a fit mode derives the zoom from
     /// the window size instead.
     pub zoom: f32,
-    /// The 0-based page at the top of the view. A page rather than a scroll
-    /// offset, since the offset depends on the window size, zoom and spread.
+    /// The 0-based page being read. A page rather than a scroll offset, since
+    /// the offset depends on the window size, zoom and spread.
     pub page: usize,
 }
 
@@ -119,10 +119,13 @@ struct Settling {
 /// the row at the top of the view, and how far into that row the view starts,
 /// as a fraction of the row's height. A scroll offset or a row index would not
 /// do, since both mean a different page once the zoom or the spread changes.
+/// The page being read is kept too, as at the end of the document it can be one
+/// further down.
 #[derive(Clone, Copy)]
 struct Place {
     page: usize,
     into_row: f32,
+    reading: usize,
 }
 
 /// The point a pinch zooms about, held so that it means the same place on the
@@ -317,6 +320,48 @@ fn row_at(inner: &Inner, offset: f32) -> (usize, f32) {
     let rows = offset / row_height;
     let row = ((rows + ROW_SNAP).floor().max(0.0) as usize).min(last);
     (row, (rows - row as f32).clamp(0.0, 1.0))
+}
+
+/// Whether the continuous view is at the very end of the document, which
+/// keeps the rows below the top one from ever reaching the top.
+fn at_end(inner: &Inner) -> bool {
+    inner.scroll_px >= max_scroll_px(inner) - 1.0
+}
+
+/// The row being read now that the continuous view has moved: the one at the
+/// top, or at the end of the document `row` if it is further down.
+fn row_read(inner: &Inner, row: usize) -> usize {
+    let (top, _) = row_at(inner, inner.scroll_px);
+    if at_end(inner) { row.max(top) } else { top }
+}
+
+/// Scrolls the continuous view to `offset` as the reader does, without asking
+/// for a page. Coming to the end that way reads the last page, and once
+/// there the page being read stays until the view leaves it.
+fn scroll_to(inner: &mut Inner, offset: f32) {
+    let was_at_end = at_end(inner);
+    inner.scroll_px = offset;
+    if at_end(inner) && !was_at_end {
+        read_last_page(inner);
+    }
+    inner.current_row = row_read(inner, inner.current_row);
+}
+
+/// Makes the last page the one being read, at the end of the document.
+fn read_last_page(inner: &mut Inner) {
+    inner.current_row = inner.specs.len().saturating_sub(1);
+    inner.reading_page = inner.pages_pt.len().saturating_sub(1);
+}
+
+/// The page being read on stepping to `row` in the direction `dir`: its
+/// first, or going forward onto the last row the document's last page, so
+/// that going on to the end reads as the end in a spread too.
+fn page_stepped_to(inner: &Inner, row: usize, dir: i32) -> usize {
+    if dir > 0 && row + 1 == inner.specs.len() {
+        inner.pages_pt.len() - 1
+    } else {
+        inner.specs[row].left
+    }
 }
 
 /// The rows on screen: in continuous mode those the viewport spans from the
@@ -670,8 +715,6 @@ struct ImageState {
     small: usize,
 }
 
-/// The page being read when `spec` is the row at the top: the page last asked
-/// for if the row holds it, otherwise the row's first page.
 /// The outline entries the 0-based pages `shown` belong to, from the page
 /// each entry goes to in the order they are listed. Every entry that goes
 /// to one of the pages is theirs, in list order. Where none does, the pages
@@ -695,6 +738,8 @@ pub(crate) fn headings_for(pages: &[i32], shown: &[i32]) -> Vec<usize> {
         .collect()
 }
 
+/// The page being read when `spec` is the row being read: the page last asked
+/// for if the row holds it, otherwise the row's first page.
 fn reading_page_in(inner: &Inner, spec: &RowSpec) -> usize {
     if spec.right == Some(inner.reading_page) { inner.reading_page } else { spec.left }
 }
@@ -798,7 +843,9 @@ struct Inner {
     spread: Spread,
     /// Continuous scrolling, rather than one row at a time.
     continuous: bool,
-    /// The row at the top of the view, or the one shown in paged mode.
+    /// The row being read: the one shown in paged mode, and in continuous mode
+    /// the one at the top of the view, or at the end of the document one
+    /// further down that was asked for or scrolled to (see [`row_read`]).
     current_row: usize,
     /// Current continuous scroll offset from the top, in logical pixels.
     scroll_px: f32,
@@ -823,9 +870,10 @@ struct Inner {
     /// Rendered sidebar thumbnails, indexed by page (empty until rendered).
     thumb_images: Vec<Image>,
     /// The page the reader last asked for (the page field, the outline, a
-    /// thumbnail or a restored setting). A spread's row holds two pages, and
-    /// when it is the one at the top this says which of them is being read, so
-    /// going back to single pages lands on it rather than on its neighbour.
+    /// thumbnail or a restored setting) or stepped to, or the last one if they
+    /// scrolled to the end. A spread's row holds two pages, and when it is the
+    /// row being read this says which of them is, so going back to single
+    /// pages lands on it rather than on its neighbour.
     reading_page: usize,
     /// The offset the continuous list holds, as last set or reported.
     shown_px: f32,
@@ -998,8 +1046,9 @@ impl Viewer {
         }
     }
 
-    /// The 0-based page being read: the one a bookmark goes on, and the one
-    /// the view comes back to when the document is reopened.
+    /// The 0-based page being read: the one the page counter shows, the one a
+    /// bookmark goes on, and the one the view comes back to when the document
+    /// is reopened.
     pub fn reading_page(&self) -> usize {
         let inner = self.inner.borrow();
         inner.specs.get(inner.current_row).map_or(0, |spec| reading_page_in(&inner, spec))
@@ -1169,6 +1218,7 @@ impl Viewer {
     pub fn set_viewport(&self, width: f32, height: f32) {
         let scale_factor =
             self.window.upgrade().map(|window| window.window().scale_factor()).unwrap_or(1.0);
+        let short = self.short_of_end();
 
         let (first, unchanged, fit_active, density_changed) = {
             let mut inner = self.inner.borrow_mut();
@@ -1189,8 +1239,17 @@ impl Viewer {
             } else if fit_active || density_changed {
                 self.rerender_when_settled();
             }
-            // Viewport size affects paged centering and scroll limits.
+            // Viewport size affects paged centering and scroll limits, and
+            // whether the view is at the end of the document.
             self.push_paged_offsets();
+            {
+                let mut inner = self.inner.borrow_mut();
+                if inner.continuous && !inner.position_pending {
+                    inner.current_row = row_read(&inner, inner.current_row);
+                }
+            }
+            self.update_current_page();
+            self.read_on_to_end(short);
         }
 
         let position_pending = std::mem::take(&mut self.inner.borrow_mut().position_pending);
@@ -1248,13 +1307,17 @@ impl Viewer {
     }
 
     pub fn fit_width(&self) {
+        let short = self.short_of_end();
         self.inner.borrow_mut().fit = FitMode::Width;
         self.apply_fit();
+        self.read_on_to_end(short);
     }
 
     pub fn fit_page(&self) {
+        let short = self.short_of_end();
         self.inner.borrow_mut().fit = FitMode::Page;
         self.apply_fit();
+        self.read_on_to_end(short);
     }
 
     /// Selects continuous scroll or one-row-per-screen. Either direction keeps
@@ -1335,8 +1398,7 @@ impl Viewer {
                 }
                 inner.settling = None;
             }
-            inner.scroll_px = offset.max(0.0);
-            inner.current_row = row_at(&inner, inner.scroll_px).0;
+            scroll_to(&mut inner, offset.max(0.0));
         }
         self.update_current_page();
         self.request_visible();
@@ -1568,11 +1630,16 @@ impl Viewer {
 
     /// Home: start of the first page.
     pub fn nav_home(&self) {
+        self.inner.borrow_mut().reading_page = 0;
         self.scroll_to_row(0);
     }
 
     /// End: the very bottom of the document, so the last page is fully visible.
     pub fn nav_end(&self) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.reading_page = inner.pages_pt.len().saturating_sub(1);
+        }
         self.jump(usize::MAX, true);
     }
 
@@ -1643,6 +1710,7 @@ impl Viewer {
                 return;
             }
             inner.current_row = target;
+            inner.reading_page = page_stepped_to(&inner, target, dir);
             inner.paged_scroll_x = 0.0;
             inner.overscroll = 0.0;
         }
@@ -1701,17 +1769,17 @@ impl Viewer {
     /// Moves to the previous/next page boundary from the current position.
     fn page_jump(&self, dir: i32) {
         let target = {
-            let inner = self.inner.borrow();
+            let mut inner = self.inner.borrow_mut();
             if inner.specs.is_empty() {
                 return;
             }
             let last = inner.specs.len() as i32 - 1;
-            let row = if inner.continuous {
+            // At the end of the document there may be rows left below the one
+            // being read, but going back has to move the view.
+            let row = if inner.continuous && dir < 0 {
                 let (row, into_row) = row_at(&inner, inner.scroll_px);
                 let row = row as i32;
-                if dir > 0 {
-                    row + 1
-                } else if into_row > PARTWAY {
+                if into_row > PARTWAY {
                     // Scrolled partway into a page: snap to that page's start.
                     row
                 } else {
@@ -1720,9 +1788,34 @@ impl Viewer {
             } else {
                 inner.current_row as i32 + dir
             };
-            row.clamp(0, last)
+            let target = row.clamp(0, last) as usize;
+            inner.reading_page = page_stepped_to(&inner, target, dir);
+            target
         };
-        self.scroll_to_row(target as usize);
+        self.scroll_to_row(target);
+    }
+
+    /// Whether the continuous view has yet to come to the end of the document,
+    /// for [`Viewer::read_on_to_end`] once its zoom or size has changed.
+    fn short_of_end(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.continuous && inner.view.is_some() && !inner.position_pending && !at_end(&inner)
+    }
+
+    /// Reads the last page if a new zoom or size has brought a view that was
+    /// `short` of the end of the document there, as scrolling there does.
+    /// There is nowhere left to scroll, so the reader could not get to it. In
+    /// a document now all in view the page stays the one it was, as there is
+    /// no end to come to.
+    fn read_on_to_end(&self, short: bool) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !short || !at_end(&inner) || max_scroll_px(&inner) <= 1.0 {
+                return;
+            }
+            read_last_page(&mut inner);
+        }
+        self.update_current_page();
     }
 
     /// Adjusts the continuous scroll offset by a delta, clamped to the document.
@@ -1730,15 +1823,21 @@ impl Viewer {
         let target = {
             let mut inner = self.inner.borrow_mut();
             let target = (inner.scroll_px + delta_px).clamp(0.0, max_scroll_px(&inner));
-            inner.scroll_px = target;
+            scroll_to(&mut inner, target);
+            // A page asked for near the end is read with the view at the end
+            // already, so going on down from it does not move the view.
+            if delta_px > 0.0 && at_end(&inner) && max_scroll_px(&inner) > 1.0 {
+                read_last_page(&mut inner);
+            }
             target
         };
         self.show_offset(target);
         self.update_current_page();
     }
 
-    /// Moves so the given row is at the top: scrolls the ListView in continuous
-    /// mode, or swaps the shown row in paged mode.
+    /// Moves so the given row is at the top, or as near it as the end of the
+    /// document lets it: scrolls the ListView in continuous mode, or swaps the
+    /// shown row in paged mode.
     fn scroll_to_row(&self, row: usize) {
         self.jump(row, false);
     }
@@ -1755,14 +1854,18 @@ impl Viewer {
             }
             let row = row.min(inner.specs.len() - 1);
             inner.current_row = row;
+            let max = max_scroll_px(&inner);
             let target_px =
-                if to_bottom { max_scroll_px(&inner) } else { row as f32 * row_height_px(&inner) };
+                if to_bottom { max } else { (row as f32 * row_height_px(&inner)).min(max) };
             inner.scroll_px = target_px;
             (inner.continuous, target_px)
         };
         if continuous {
             self.show_offset(target_px);
-            self.request_current_row();
+            // Not only the row asked for: at the end of the document the view
+            // may not move, and then the list reports nothing to ask for the
+            // rest of the rows on screen after.
+            self.request_visible();
         } else {
             self.show_paged_row();
         }
@@ -1784,6 +1887,7 @@ impl Viewer {
     }
 
     fn set_zoom(&self, zoom: f32) {
+        let short = self.short_of_end();
         let place = self.place();
         {
             let mut inner = self.inner.borrow_mut();
@@ -1792,6 +1896,7 @@ impl Viewer {
         }
         self.apply_density();
         self.restore_place(place);
+        self.read_on_to_end(short);
         self.rerender_view();
     }
 
@@ -1801,6 +1906,7 @@ impl Viewer {
         let Some(anchor) = self.anchor_at(x, y) else {
             return;
         };
+        let short = self.short_of_end();
         {
             let mut inner = self.inner.borrow_mut();
             inner.fit = FitMode::Free;
@@ -1808,6 +1914,7 @@ impl Viewer {
         }
         self.apply_density();
         self.restore_anchor(anchor, x, y);
+        self.read_on_to_end(short);
     }
 
     /// The place on the page under the point `x`, `y` of the page area.
@@ -1849,7 +1956,7 @@ impl Viewer {
                     let target = ((row as f32 + into_row) * row_height_px(&inner) - y)
                         .clamp(0.0, max_scroll_px(&inner));
                     inner.scroll_px = target;
-                    inner.current_row = row_at(&inner, target).0;
+                    inner.current_row = row_read(&inner, inner.current_row);
                     let content_w = list_content_width(&inner);
                     let view_w = inner.view.map_or(0.0, |(w, _)| w);
                     let offset_x = (x - content_w / 2.0 - from_middle * inner.zoom)
@@ -1935,7 +2042,8 @@ impl Viewer {
         } else {
             (inner.current_row.min(last), 0.0)
         };
-        Some(Place { page: reading_page_in(&inner, &inner.specs[row]), into_row })
+        let reading = reading_page_in(&inner, &inner.specs[inner.current_row.min(last)]);
+        Some(Place { page: reading_page_in(&inner, &inner.specs[row]), into_row, reading })
     }
 
     /// Puts the reader back at `place` after a relayout: in continuous mode by
@@ -1950,11 +2058,12 @@ impl Viewer {
             let Some(&(row, _)) = inner.page_loc.get(place.page) else {
                 return;
             };
-            inner.current_row = row;
+            inner.current_row = inner.page_loc.get(place.reading).map_or(row, |&(row, _)| row);
             if inner.continuous && !inner.position_pending {
                 let target = ((row as f32 + place.into_row) * row_height_px(&inner))
                     .clamp(0.0, max_scroll_px(&inner));
                 inner.scroll_px = target;
+                inner.current_row = row_read(&inner, inner.current_row);
                 Some(target)
             } else {
                 None
@@ -3262,7 +3371,7 @@ impl Viewer {
 
     /// Requests the current row (high priority) plus a few neighbors on each
     /// side as prefetch, each unless already rendered at the current scale.
-    /// Used by paged mode and one-shot navigation.
+    /// Used by paged mode.
     fn request_current_row(&self) {
         let (visible, neighbors) = {
             let inner = self.inner.borrow();
@@ -3327,30 +3436,11 @@ impl Viewer {
         }
     }
 
-    /// Publishes the page number shown by the toolbar. Normally the page at the
-    /// top of the view, and of a spread there the one the reader asked for. At
-    /// the very bottom of the document it reports the last page, so "End" reads
-    /// as the last page even in spread mode (where the top row's left page
-    /// would otherwise be one short).
+    /// Publishes the page number shown by the toolbar, that of the page being
+    /// read (see [`Viewer::reading_page`]), or 0 in a document without pages.
     fn update_current_page(&self) {
-        let page = {
-            let inner = self.inner.borrow();
-            let last_row = inner.specs.len().saturating_sub(1);
-            let at_end = if inner.continuous {
-                let max = max_scroll_px(&inner);
-                max > 0.0 && inner.scroll_px >= max - 1.0
-            } else {
-                inner.current_row == last_row
-            };
-            if at_end {
-                inner.pages_pt.len() as i32
-            } else {
-                inner
-                    .specs
-                    .get(inner.current_row)
-                    .map_or(0, |spec| reading_page_in(&inner, spec) as i32 + 1)
-            }
-        };
+        let empty = self.inner.borrow().specs.is_empty();
+        let page = if empty { 0 } else { self.reading_page() as i32 + 1 };
         if let Some(window) = self.window() {
             window.set_current_page(page);
         }
