@@ -1113,7 +1113,10 @@ impl Viewer {
     /// would hold a full budget of pixels that nobody is looking at.
     pub fn deactivate(&self) {
         self.active.set(false);
+        // The button is let go of over the other tab, so this one never hears
+        // of it.
         self.capture_cancel();
+        self.select_cancel();
         // The view is asked for below at the size it has now, settled or not.
         self.resize_timer.stop();
         self.inner.borrow_mut().pinch_from = None;
@@ -2851,6 +2854,7 @@ impl Viewer {
             self.selection.borrow_mut().pending_link = Some((page, x, y, link));
             return;
         }
+        self.selection.borrow_mut().pending_link = None;
         self.start_selection(page, x, y);
     }
 
@@ -2910,6 +2914,18 @@ impl Viewer {
         self.selection.borrow_mut().drag = None;
         self.drag_scroll.stop();
         None
+    }
+
+    /// The press was taken away rather than let go of, by another gesture or
+    /// another tab: a link it was on is not followed, and what a drag has
+    /// selected so far stays.
+    pub fn select_cancel(&self) {
+        {
+            let mut selection = self.selection.borrow_mut();
+            selection.pending_link = None;
+            selection.drag = None;
+        }
+        self.drag_scroll.stop();
     }
 
     /// The wheel turned by `delta_x`, `delta_y` during a drag, which holds the
@@ -3043,6 +3059,7 @@ impl Viewer {
             let mut selection = self.selection.borrow_mut();
             selection.range = None;
             selection.drag = None;
+            selection.pending_link = None;
         }
         self.drag_scroll.stop();
         self.show_selection();

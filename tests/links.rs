@@ -101,6 +101,35 @@ fn a_click_on_a_link_lets_go_of_the_selection() {
     h.viewer.select_done();
 }
 
+#[test]
+fn a_press_on_a_link_given_up_is_not_followed_by_a_later_click() {
+    let t = Tabs::new();
+    t.open("a.pdf", 3);
+    t.open("b.pdf", 3);
+    t.window.invoke_select_tab(0);
+    t.index_text(0, &[&["Read chapter two for more"], &[], &[]]);
+    let viewer = t.viewer(0);
+    let link = || link_over(0, 5, 7, LinkTarget::Page { page: 2, top: None });
+    viewer.set_links(vec![vec![link()], vec![], vec![]]);
+    let ((on_x, on_y), (beside_x, beside_y)) = (at(0, 6), at(0, 20));
+
+    // The button is let go of over another tab.
+    viewer.select_from(0, on_x, on_y);
+    t.window.invoke_select_tab(1);
+    t.window.invoke_select_tab(0);
+    assert!(viewer.select_done().is_none(), "the other tab's release followed the link");
+
+    // Esc lets go of the press along with the selection.
+    viewer.select_from(0, on_x, on_y);
+    viewer.clear_selection();
+    assert!(viewer.select_done().is_none(), "a press given up followed the link");
+
+    // A press whose release never came does not outlive the next one.
+    viewer.select_from(0, on_x, on_y);
+    viewer.select_from(0, beside_x, beside_y);
+    assert!(viewer.select_done().is_none(), "a click beside the link followed it");
+}
+
 /// The links in a file: a page's own `/Rect` and `/Dest` are in PDF user
 /// space, with the origin at the bottom-left of its 792pt tall page, and
 /// come out in points from the top-left corner like everything else.

@@ -7,7 +7,10 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Scratch, write_text_pdf};
+use i_slint_backend_testing::mock_elapsed_time;
 use melkkipdf::testing::{Harness, Tabs, selection_areas};
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
@@ -168,6 +171,32 @@ fn a_page_without_text_selects_nothing() {
     drag(&h, 0, at(0, 0), at(3, 0));
     assert!(h.selection(0).is_empty());
     assert_eq!(h.viewer.selected_text(), None);
+}
+
+#[test]
+fn a_tab_in_the_background_ends_its_drag() {
+    let t = Tabs::new();
+    t.open("a.pdf", 10);
+    t.open("b.pdf", 10);
+    t.window.invoke_select_tab(0);
+    t.index_text(0, &[&["the cat sat"] as &[&str]; 10]);
+    let viewer = t.viewer(0);
+    viewer.set_viewport(1000.0, 900.0);
+    let (x, y) = at(0, 0);
+    viewer.select_from(0, x, y);
+    viewer.select_to(0, x, 1000.0);
+    let reached = viewer.selected_text();
+
+    t.window.invoke_select_tab(1);
+    for _ in 0..20 {
+        mock_elapsed_time(Duration::from_millis(50));
+    }
+    assert_eq!(viewer.selected_text(), reached, "the drag went on in the background");
+    t.window.invoke_select_tab(0);
+    assert_eq!(viewer.reading_page(), 0);
+    // The button let go of over the other tab is not still held here.
+    viewer.select_to(0, x, 100.0);
+    assert_eq!(viewer.selected_text(), reached);
 }
 
 #[test]
