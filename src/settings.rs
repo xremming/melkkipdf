@@ -6,6 +6,7 @@
 //! old one, so a crash mid-write leaves the previous version intact.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,7 +137,8 @@ impl Store {
     /// on Linux (inside the flatpak's own directory when sandboxed) and the
     /// application support directory on macOS, which has no state directory.
     pub fn open_default() -> Self {
-        let directory = dirs::state_dir()
+        let directory = flatpak_state_dir(|name| std::env::var_os(name))
+            .or_else(dirs::state_dir)
             .map(|dir| dir.join("melkkipdf"))
             .or_else(|| dirs::data_dir().map(|dir| dir.join("io.github.xremming.MelkkiPDF")));
         match directory {
@@ -420,6 +422,20 @@ impl Store {
     }
 }
 
+/// The state directory of the flatpak the viewer runs in, when it runs in one
+/// from before 1.13.1. Those leave `XDG_STATE_HOME` as the reader's session has
+/// it, set or not, and the usual place is then in the reader's own home, which
+/// the sandbox may only read. This is where later ones point it. `var` looks up
+/// an environment variable.
+fn flatpak_state_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let id = var("FLATPAK_ID")?;
+    let app = PathBuf::from(var("HOME")?).join(".var/app").join(id);
+    if var("XDG_STATE_HOME").is_some_and(|dir| Path::new(&dir).starts_with(&app)) {
+        return None;
+    }
+    Some(app.join(".local/state"))
+}
+
 /// The hue for a flag added to `bookmarks`: the first of [`PALETTE`] that
 /// the fewest of them have.
 fn next_hue(bookmarks: &[Bookmark]) -> u16 {
@@ -467,7 +483,7 @@ fn backup_path(file: &Path) -> PathBuf {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{MAX_DOCUMENTS, PALETTE, SHAPES, Session, Shape, Store};
+    use super::{MAX_DOCUMENTS, PALETTE, SHAPES, Session, Shape, Store, flatpak_state_dir};
     use crate::{FitMode, Spread, ViewSettings};
 
     /// A fresh, empty directory for one test's settings file, removed again
@@ -635,6 +651,25 @@ mod tests {
         assert!(contents["documents"][0]["bookmarks"][0]["shape"].is_string());
         assert!(contents["image_filters"].is_object());
         assert!(contents["version"].as_u64().unwrap() > 2);
+    }
+
+    #[test]
+    fn an_old_flatpak_keeps_its_state_in_the_apps_own_directory() {
+        let state_dir = |variables: &[(&str, &str)]| {
+            flatpak_state_dir(|name| {
+                variables.iter().find(|(known, _)| *known == name).map(|(_, value)| value.into())
+            })
+        };
+        let (home, id) = (("HOME", "/home/a"), ("FLATPAK_ID", "org.example.App"));
+        let own = "/home/a/.var/app/org.example.App/.local/state";
+        assert_eq!(state_dir(&[home, id]), Some(own.into()));
+        // The reader's session may say where to keep state outside it.
+        let session = ("XDG_STATE_HOME", "/home/a/.local/state");
+        assert_eq!(state_dir(&[home, id, session]), Some(own.into()));
+        // A flatpak that points into its own directory, and no flatpak at all,
+        // are left to the usual place.
+        assert_eq!(state_dir(&[home, id, ("XDG_STATE_HOME", own)]), None);
+        assert_eq!(state_dir(&[home, session]), None);
     }
 
     #[test]
