@@ -84,6 +84,14 @@ fn a_drag_past_the_page_is_cut_at_its_edge_and_snaps_near_it() {
 }
 
 #[test]
+fn a_drag_along_a_straight_line_takes_the_whole_page() {
+    let h = harness();
+    drag(&h, 0, (100.0, 100.0), (105.0, 100.0));
+    assert_eq!(h.take_screenshot_requests()[0].shot, Shot::Page);
+    assert_eq!(h.screenshot_outline(), Some((0, area(0.0, 0.0, PAGE.0, PAGE.1), true)));
+}
+
+#[test]
 fn a_press_selects_text_until_the_mode_is_on() {
     let t = Tabs::new();
     t.open("a.pdf", 2);

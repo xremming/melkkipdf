@@ -63,14 +63,15 @@ impl Capture {
     /// What the capture asks the render worker for on a page of
     /// `width`×`height` points: the whole page on a click, the area the drag
     /// outlines otherwise, and the area the flash outlines, which is the
-    /// whole page for a click.
+    /// whole page for a click. A drag along a straight line, or along an edge
+    /// both its corners snap onto, outlines nothing, and so is a click too.
     pub fn request(&self, width: f32, height: f32, density: f32) -> (ScreenshotRequest, Area) {
         let page = self.page as i32;
-        if self.is_click(density) {
+        let area = self.area(width, height, density);
+        if self.is_click(density) || area.width == 0.0 || area.height == 0.0 {
             let whole = Area { x: 0.0, y: 0.0, width, height };
             (ScreenshotRequest { page, shot: Shot::Page }, whole)
         } else {
-            let area = self.area(width, height, density);
             (ScreenshotRequest { page, shot: Shot::Area(area) }, area)
         }
     }
@@ -124,6 +125,19 @@ mod tests {
         assert_eq!(flash, Area { x: 0.0, y: 0.0, width: PAGE.0, height: PAGE.1 });
         // The same movement at a lower density is further in pixels.
         assert!(!capture.is_click(2.0));
+    }
+
+    #[test]
+    fn a_drag_that_outlines_nothing_takes_the_whole_page() {
+        // Straight across, and along the top edge, onto which both corners
+        // snap.
+        for (origin, reach) in [((100.0, 200.0), (105.0, 200.0)), ((100.0, 2.0), (300.0, 4.0))] {
+            let mut capture = Capture::begin(0, origin.0, origin.1);
+            capture.reach = reach;
+            let (request, flash) = capture.request(PAGE.0, PAGE.1, 1.0);
+            assert_eq!(request.shot, Shot::Page);
+            assert_eq!(flash, Area { x: 0.0, y: 0.0, width: PAGE.0, height: PAGE.1 });
+        }
     }
 
     #[test]
