@@ -157,6 +157,18 @@ pub struct Loaded {
     pub result: Result<DocumentInfo, String>,
 }
 
+/// Opens the document at `path` and reads it, or says why it cannot be shown.
+/// MuPDF opens one that needs a password without it, and then finds nothing
+/// on its pages.
+fn open(path: &str) -> Result<(Document, DocumentInfo), String> {
+    let document = Document::open(path).map_err(|err| err.to_string())?;
+    if document.needs_password().map_err(|err| err.to_string())? {
+        return Err("it needs a password".into());
+    }
+    let info = read_info(&document).map_err(|err| err.to_string())?;
+    Ok((document, info))
+}
+
 /// Reads what the viewer needs to lay out and navigate `document`. Loading
 /// every page takes a while for a long document, which is why it happens on
 /// the worker rather than on the UI thread.
@@ -284,15 +296,13 @@ pub fn spawn(
             let _ = loaded.send(Loaded { doc, result });
             let _ = window.upgrade_in_event_loop(|window| window.invoke_document_loaded());
         };
-        let opened = Document::open(&path)
-            .and_then(|document| read_info(&document).map(|info| (document, info)));
-        let document = match opened {
+        let document = match open(&path) {
             Ok((document, info)) => {
                 report(Ok(info));
                 document
             }
             Err(err) => {
-                report(Err(err.to_string()));
+                report(Err(err));
                 return;
             }
         };

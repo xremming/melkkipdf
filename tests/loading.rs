@@ -8,8 +8,9 @@ mod common;
 
 use std::path::Path;
 
-use common::{Scratch, write_pdf, write_raw_pdf};
+use common::{Scratch, write_pdf, write_raw_pdf, write_text_pdf};
 use melkkipdf::testing::Tabs;
+use mupdf::pdf::{Encryption, PdfDocument, PdfWriteOptions};
 use slint::Model;
 
 /// Writes a PDF of two blank pages, objects 3 and 4, with the outline
@@ -105,4 +106,36 @@ fn an_outline_entry_without_a_title_does_not_crash() {
     let t = Tabs::new();
     t.open_file(&path);
     assert_eq!(outline(&t), [("".into(), 0, 0), ("Two".into(), 1, 0)]);
+}
+
+/// MuPDF opens it all the same, and draws its pages blank.
+#[test]
+fn a_document_that_needs_a_password_is_refused_and_says_so() {
+    let directory = Scratch::new("password");
+    let plain = directory.join("plain.pdf");
+    write_text_pdf(&plain, &[&["secret"]]);
+    let document = PdfDocument::open(plain.to_str().unwrap()).unwrap();
+    let protect = |name: &str, user: &str| {
+        let path = directory.join(name);
+        let mut options = PdfWriteOptions::default();
+        options
+            .set_encryption(Encryption::Aes256)
+            .set_user_password(user)
+            .set_owner_password("owner");
+        document.save_with_options(path.to_str().unwrap(), options).unwrap();
+        path
+    };
+
+    let t = Tabs::new();
+    t.open_file(&protect("locked.pdf", "letmein"));
+    assert!(t.titles().is_empty());
+    let notice = t.window.get_notice();
+    assert!(notice.ends_with("locked.pdf: it needs a password."), "{notice}");
+
+    // A password only for changing the document keeps nobody from reading it.
+    t.open_file(&protect("restricted.pdf", ""));
+    assert_eq!(t.titles(), ["restricted.pdf"]);
+    t.finish_indexing();
+    t.viewer(0).search_edited("secret");
+    assert!(!t.window.get_search_status().contains("No matches"));
 }
