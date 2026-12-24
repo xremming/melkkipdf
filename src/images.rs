@@ -23,6 +23,7 @@ use mupdf::{ColorParams, Colorspace, Device, Document, Error, Image, Matrix, Pag
 use slint::Weak;
 
 use crate::MainWindow;
+use crate::render::page_count;
 use crate::search::Area;
 
 /// An image embedded in the document and drawn on a page: where it is
@@ -259,7 +260,7 @@ pub fn spawn_cataloguer(
                 return;
             }
         };
-        let count = document.page_count().unwrap_or(0).max(0);
+        let count = page_count(&document).unwrap_or(0).max(0);
         let mut batch = Vec::new();
         let mut first_page = 0;
         let mut last_sent = Instant::now();

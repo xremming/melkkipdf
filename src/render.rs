@@ -141,7 +141,8 @@ pub struct Picture {
 /// What a worker reads from a document before rendering any of it.
 pub struct DocumentInfo {
     /// Every page's size in points, which lays out the whole document before
-    /// any page is rendered.
+    /// any page is rendered. A page that cannot be read has the size of the
+    /// one before it.
     pub pages_pt: Vec<(f32, f32)>,
     /// The outline (bookmarks) as `(title, 0-based page, depth)`, depth-first.
     /// Empty when the document has none, or it cannot be read.
@@ -169,6 +170,19 @@ fn open(path: &str) -> Result<(Document, DocumentInfo), String> {
     Ok((document, info))
 }
 
+/// The size in points given to a page that cannot be read when there is none
+/// before it to take the size of: US Letter, which is also what MuPDF gives
+/// a page that does not say.
+const STAND_IN_PT: (f32, f32) = (612.0, 792.0);
+
+/// How many pages `document` has. A PDF can claim more than there are, which
+/// MuPDF finds out and corrects only as the first page is loaded, so every
+/// worker has to count this way to count the same.
+pub fn page_count(document: &Document) -> Result<i32, Error> {
+    let _ = document.load_page(0);
+    document.page_count()
+}
+
 /// Reads what the viewer needs to lay out and navigate `document`. Loading
 /// every page takes a while for a long document, which is why it happens on
 /// the worker rather than on the UI thread.
@@ -181,14 +195,29 @@ fn read_info(document: &Document) -> Result<DocumentInfo, Error> {
         }
     }
 
-    let count = document.page_count()?;
+    let count = page_count(document)?;
     let mut pages_pt = Vec::with_capacity(count.max(0) as usize);
     let mut links = Vec::with_capacity(count.max(0) as usize);
+    let mut any_read = false;
+    let mut first_error = None;
     for index in 0..count {
-        let page = document.load_page(index)?;
-        let bounds = page.bounds()?;
-        pages_pt.push((bounds.width(), bounds.height()));
-        links.push(read_links(&page, &bounds));
+        match document.load_page(index).and_then(|page| Ok((page.bounds()?, page))) {
+            Ok((bounds, page)) => {
+                any_read = true;
+                pages_pt.push((bounds.width(), bounds.height()));
+                links.push(read_links(&page, &bounds));
+            }
+            // One bad page must not keep the rest from being read. It fails
+            // again when it is drawn, and is shown as failed then.
+            Err(err) => {
+                pages_pt.push(pages_pt.last().copied().unwrap_or(STAND_IN_PT));
+                links.push(Vec::new());
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if !any_read && let Some(err) = first_error {
+        return Err(err);
     }
     let mut outline = Vec::new();
     if let Ok(outlines) = document.outlines() {

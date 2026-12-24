@@ -108,6 +108,69 @@ fn an_outline_entry_without_a_title_does_not_crash() {
     assert_eq!(outline(&t), [("".into(), 0, 0), ("Two".into(), 1, 0)]);
 }
 
+/// A tool that removes pages carelessly leaves the old count behind.
+#[test]
+fn a_document_claiming_more_pages_than_it_has_opens_with_those_it_has() {
+    let directory = Scratch::new("overstated");
+    let path = directory.join("a.pdf");
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 4 >>",
+        page,
+        page,
+    ];
+    write_raw_pdf(&path, &objects.map(String::from));
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    assert_eq!(t.titles(), ["a.pdf"], "{}", t.window.get_notice());
+    assert_eq!(t.window.get_page_count(), 2);
+}
+
+#[test]
+fn a_page_that_cannot_be_read_does_not_keep_the_document_from_opening() {
+    let directory = Scratch::new("unreadable");
+    let path = directory.join("a.pdf");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>",
+        // Its own parent, which it would inherit its size from.
+        "<< /Type /Page /Parent 4 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 600] >>",
+    ];
+    write_raw_pdf(&path, &objects.map(String::from));
+    let document = mupdf::Document::open(path.to_str().unwrap()).unwrap();
+    assert!(document.load_page(1).is_err());
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    assert_eq!(t.titles(), ["a.pdf"], "{}", t.window.get_notice());
+    assert_eq!(t.window.get_page_count(), 3);
+    // It stands in the size of the page before it.
+    let sizes: Vec<(f32, f32)> =
+        t.window.get_rows().iter().map(|row| (row.left.width_pt, row.left.height_pt)).collect();
+    assert_eq!(sizes, [(300.0, 400.0), (300.0, 400.0), (500.0, 600.0)]);
+}
+
+#[test]
+fn a_document_with_no_page_that_can_be_read_says_why() {
+    let directory = Scratch::new("none-readable");
+    let path = directory.join("a.pdf");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 3 0 R >>",
+    ];
+    write_raw_pdf(&path, &objects.map(String::from));
+
+    let t = Tabs::new();
+    t.open_file(&path);
+    assert!(t.titles().is_empty());
+    assert!(t.window.get_notice().contains("Failed to open"), "{}", t.window.get_notice());
+}
+
 /// MuPDF opens it all the same, and draws its pages blank.
 #[test]
 fn a_document_that_needs_a_password_is_refused_and_says_so() {

@@ -23,6 +23,7 @@ use mupdf::{Document, TextPageFlags};
 use slint::Weak;
 
 use crate::MainWindow;
+use crate::render::page_count;
 
 /// Marks a byte of the index's text that no character on the page produced:
 /// the space put between two lines.
@@ -461,7 +462,7 @@ pub fn spawn_indexer(
                 return;
             }
         };
-        let count = document.page_count().unwrap_or(0).max(0);
+        let count = page_count(&document).unwrap_or(0).max(0);
         let mut batch = Vec::new();
         let mut first_page = 0;
         let mut last_sent = Instant::now();
