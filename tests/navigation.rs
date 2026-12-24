@@ -1,10 +1,11 @@
 //! Keyboard / wheel navigation behavior. Run with `cargo test --features testing`.
 #![cfg(feature = "testing")]
 
+use i_slint_backend_testing::ElementHandle;
 use melkkipdf::Spread;
-use melkkipdf::testing::{Harness, Tabs};
+use melkkipdf::testing::{Harness, Screenshot, Tabs};
 use slint::ComponentHandle;
-use slint::platform::{Key, WindowEvent};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 
 /// A harness with a known viewport, so fit and scroll math are defined.
 fn setup(count: usize) -> Harness {
@@ -247,6 +248,91 @@ fn a_colon_types_a_page_number_into_the_page_field() {
     assert_eq!(t.window.get_current_page(), 12);
 }
 
+/// What the page field in the toolbar says, once the window has had a frame
+/// to react to what changed.
+fn page_field(t: &Tabs) -> String {
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    let field = ElementHandle::find_by_element_id(&t.window, "PageField::input")
+        .next()
+        .expect("no page field");
+    field.accessible_value().expect("the page field has no text").into()
+}
+
+#[test]
+fn a_page_number_half_typed_outlasts_a_look_at_another_window() {
+    let t = Tabs::new();
+    t.open("a.pdf", 200);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+    let activate = |active| {
+        t.window.window().dispatch_event(WindowEvent::WindowActiveChanged(active));
+    };
+    activate(true);
+    t.viewer(0).go_to_page("5");
+    for key in [":", "1", "2"] {
+        press(&t, key);
+    }
+    activate(false);
+    assert_eq!(page_field(&t), "12", "the number went with the focus");
+    activate(true);
+    assert_eq!(page_field(&t), "12", "the number did not come back");
+    press(&t, "0");
+    press(&t, Key::Return);
+    assert_eq!(t.window.get_current_page(), 120);
+
+    // The cursor going to the search field gives a number up, as Esc does.
+    for key in [":", "7"] {
+        press(&t, key);
+    }
+    let window = t.window.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    press(&t, "f");
+    window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    assert_eq!(page_field(&t), "120");
+}
+
+#[test]
+fn the_page_field_follows_the_page_after_a_number_was_typed_into_it() {
+    let t = Tabs::new();
+    t.open("a.pdf", 20);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+    assert_eq!(page_field(&t), "1");
+
+    for key in [":", "1", "2"] {
+        press(&t, key);
+    }
+    assert_eq!(page_field(&t), "12");
+    press(&t, Key::Return);
+    assert_eq!(page_field(&t), "12");
+    t.viewer(0).go_to_page("5");
+    assert_eq!(page_field(&t), "5", "the field stopped following the page");
+
+    // The page it leads to does not change, so the field has to go back to
+    // the page by itself.
+    for key in [":", "9", "9", "9"] {
+        press(&t, key);
+    }
+    press(&t, Key::Return);
+    assert_eq!(page_field(&t), t.window.get_current_page().to_string());
+
+    // A number given up with Esc, or with a click on the document, goes too.
+    t.viewer(0).go_to_page("5");
+    for key in [":", "7"] {
+        press(&t, key);
+    }
+    press(&t, Key::Escape);
+    assert_eq!(page_field(&t), "5", "Esc left the number typed in the field");
+    for key in [":", "7"] {
+        press(&t, key);
+    }
+    let position = slint::LogicalPosition::new(600.0, 500.0);
+    let button = PointerEventButton::Left;
+    t.window.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+    t.window.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(page_field(&t), "5", "a click left the number typed in the field");
+}
+
 #[test]
 fn zoom_and_fit_have_single_keys() {
     let t = Tabs::new();
@@ -268,4 +354,97 @@ fn zoom_and_fit_have_single_keys() {
     press(&t, "=");
     // At 100% a point is a CSS pixel: 96 per inch over 72 points.
     assert!((t.window.get_density() - 96.0 / 72.0).abs() < 1e-4, "= is 100%");
+}
+
+/// Presses and releases `key` with `modifier` held.
+fn press_with(t: &Tabs, modifier: Key, key: impl Into<slint::SharedString> + Clone) {
+    let window = t.window.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: modifier.into() });
+    press(t, key);
+    window.dispatch_event(WindowEvent::KeyReleased { text: modifier.into() });
+}
+
+#[test]
+fn caps_lock_does_not_change_what_the_single_keys_do() {
+    let t = Tabs::new();
+    t.open("a.pdf", 20);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+
+    // Caps Lock turns the letters into capitals with no Shift held.
+    press(&t, "D");
+    assert_eq!(t.flags().len(), 1, "D did not flag the page");
+    press(&t, "C");
+    assert!(!t.window.get_continuous(), "C did not switch modes");
+    press(&t, "A");
+    press(&t, "J");
+    assert_eq!(t.window.get_current_page(), 2);
+    press(&t, "J");
+    press(&t, "D");
+    press(&t, "K");
+    press(&t, "D");
+    assert_eq!(t.flags().len(), 3);
+
+    // From page 2 the next flag is on page 3, and the previous on page 1.
+    press(&t, "B");
+    assert_eq!(t.window.get_current_page(), 3, "B went back with Caps Lock on");
+    // With Shift held too, Linux takes the letter back to a small one while
+    // macOS leaves it a capital, and either way it is Shift+B.
+    press_shifted(&t, "b");
+    assert_eq!(t.window.get_current_page(), 2, "Shift+B went on with Caps Lock on");
+    press_shifted(&t, "B");
+    assert_eq!(t.window.get_current_page(), 1);
+    // A key with no shifted meaning still has none.
+    press_shifted(&t, "d");
+    assert_eq!(t.flags().len(), 3, "Shift+D took the flag away");
+}
+
+#[test]
+fn the_single_keys_do_nothing_with_ctrl_cmd_or_alt_held() {
+    let t = Tabs::new();
+    t.open("a.pdf", 20);
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+    t.viewer(0).set_continuous(false);
+    t.viewer(0).fit_page();
+    press(&t, "d");
+    press(&t, "m");
+    press(&t, "l");
+    press(&t, "l");
+    let density = t.window.get_density();
+
+    for modifier in [Key::Control, Key::Meta, Key::Alt] {
+        for key in ["s", "d", "m", "b", "t", "y", "h", "j", "k", "l", " "] {
+            press_with(&t, modifier, key);
+        }
+        press_with(&t, modifier, Key::PageDown);
+        assert_eq!(t.window.get_current_page(), 3, "{modifier:?} turned the page");
+        assert_eq!(t.return_page(), Some(0), "{modifier:?}+M moved the dog-ear");
+        assert_eq!(t.flags().len(), 1, "{modifier:?}+D flagged the page");
+        assert_eq!(t.window.get_density(), density, "{modifier:?}+S changed the zoom");
+        assert!(t.window.get_sidebar_open(), "{modifier:?}+T hid the sidebar");
+        assert!(!t.window.global::<Screenshot>().get_active(), "{modifier:?}+Y took a screenshot");
+    }
+    for modifier in [Key::Meta, Key::Alt] {
+        for key in ["a", "c", "o", "n", "2"] {
+            press_with(&t, modifier, key);
+        }
+        assert!(!t.window.get_continuous(), "{modifier:?}+C switched modes");
+        assert_eq!(t.window.get_spread_mode(), 0, "{modifier:?}+2 changed the spread");
+    }
+
+    // Ctrl+End and Ctrl+Home are how other viewers go to the ends.
+    press_with(&t, Key::Control, Key::End);
+    assert_eq!(t.window.get_current_page(), 20);
+    press_with(&t, Key::Control, Key::Home);
+    assert_eq!(t.window.get_current_page(), 1);
+
+    // Option types a symbol on a Mac as AltGr does elsewhere, where Alt is
+    // no part of it.
+    press_with(&t, Key::Alt, "/");
+    assert_eq!(t.window.get_search_open(), cfg!(target_os = "macos"));
+    press(&t, Key::Escape);
+    let density = t.window.get_density();
+    press_with(&t, Key::AltGr, "+");
+    assert!(t.window.get_density() > density, "AltGr kept + from zooming");
 }

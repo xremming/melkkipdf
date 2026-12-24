@@ -8,12 +8,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::mem::ManuallyDrop;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use mupdf::{Colorspace, Cookie, Device, Document, Error, Matrix, Page, Pixmap, Rect};
+use mupdf::pdf::{PdfDocument, PdfObject};
+use mupdf::{Colorspace, Cookie, Device, Document, Error, Matrix, Outline, Page, Pixmap, Rect};
 use slint::{Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, Weak};
 
 use crate::MainWindow;
@@ -141,10 +142,12 @@ pub struct Picture {
 /// What a worker reads from a document before rendering any of it.
 pub struct DocumentInfo {
     /// Every page's size in points, which lays out the whole document before
-    /// any page is rendered.
+    /// any page is rendered. A page that cannot be read has the size of the
+    /// one before it.
     pub pages_pt: Vec<(f32, f32)>,
     /// The outline (bookmarks) as `(title, 0-based page, depth)`, depth-first.
-    /// Empty when the document has none, or it cannot be read.
+    /// An entry that leads nowhere has the page -1. Empty when the document
+    /// has none, or it cannot be read.
     pub outline: Vec<(String, i32, i32)>,
     /// Every page's links (see [`crate::links`]), in page order.
     pub links: Vec<Vec<PageLink>>,
@@ -157,11 +160,36 @@ pub struct Loaded {
     pub result: Result<DocumentInfo, String>,
 }
 
+/// Opens the document at `path` and reads it, or says why it cannot be shown.
+/// MuPDF opens one that needs a password without it, and then finds nothing
+/// on its pages.
+fn open(path: &Path) -> Result<(Document, DocumentInfo), String> {
+    let document = Document::open(path).map_err(|err| err.to_string())?;
+    if document.needs_password().map_err(|err| err.to_string())? {
+        return Err("it needs a password".into());
+    }
+    let info = read_info(&document, &display_name(path)).map_err(|err| err.to_string())?;
+    Ok((document, info))
+}
+
+/// The size in points given to a page that cannot be read when there is none
+/// before it to take the size of: US Letter, which is also what MuPDF gives
+/// a page that does not say.
+const STAND_IN_PT: (f32, f32) = (612.0, 792.0);
+
+/// How many pages `document` has. A PDF can claim more than there are, which
+/// MuPDF finds out and corrects only as the first page is loaded, so every
+/// worker has to count this way to count the same.
+pub fn page_count(document: &Document) -> Result<i32, Error> {
+    let _ = document.load_page(0);
+    document.page_count()
+}
+
 /// Reads what the viewer needs to lay out and navigate `document`. Loading
 /// every page takes a while for a long document, which is why it happens on
 /// the worker rather than on the UI thread.
-fn read_info(document: &Document) -> Result<DocumentInfo, Error> {
-    fn flatten(outlines: &[mupdf::Outline], depth: i32, out: &mut Vec<(String, i32, i32)>) {
+fn read_info(document: &Document, name: &str) -> Result<DocumentInfo, Error> {
+    fn flatten(outlines: &[Outline], depth: i32, out: &mut Vec<(String, i32, i32)>) {
         for outline in outlines {
             let page = outline.dest.as_ref().map_or(-1, |dest| dest.loc.page_number as i32);
             out.push((outline.title.clone(), page, depth));
@@ -169,20 +197,109 @@ fn read_info(document: &Document) -> Result<DocumentInfo, Error> {
         }
     }
 
-    let count = document.page_count()?;
+    let count = page_count(document)?;
     let mut pages_pt = Vec::with_capacity(count.max(0) as usize);
     let mut links = Vec::with_capacity(count.max(0) as usize);
+    let mut any_read = false;
+    let mut first_error = None;
     for index in 0..count {
-        let page = document.load_page(index)?;
-        let bounds = page.bounds()?;
-        pages_pt.push((bounds.width(), bounds.height()));
-        links.push(read_links(&page, &bounds));
+        match document.load_page(index).and_then(|page| Ok((page.bounds()?, page))) {
+            Ok((bounds, page)) => {
+                any_read = true;
+                pages_pt.push((bounds.width(), bounds.height()));
+                links.push(read_links(&page, &bounds));
+            }
+            // One bad page must not keep the rest from being read. It fails
+            // again when it is drawn, and is shown as failed then.
+            Err(err) => {
+                pages_pt.push(pages_pt.last().copied().unwrap_or(STAND_IN_PT));
+                links.push(Vec::new());
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if !any_read && let Some(err) = first_error {
+        return Err(err);
     }
     let mut outline = Vec::new();
-    if let Ok(outlines) = document.outlines() {
-        flatten(&outlines, 0, &mut outline);
+    match read_outline(document) {
+        Ok(outlines) => flatten(&outlines, 0, &mut outline),
+        Err(err) => log!("Failed to read the outline of {name}: {err}."),
     }
     Ok(DocumentInfo { pages_pt, outline, links })
+}
+
+/// The outline of `document`. MuPDF gives up on all of it over a single
+/// destination it cannot resolve, such as a page number past the end, so then
+/// it is read again without those, whose entries lead nowhere.
+fn read_outline(document: &Document) -> Result<Vec<Outline>, Error> {
+    document.outlines().or_else(|err| {
+        let Ok(pdf) = PdfDocument::try_from(document.clone()) else {
+            return Err(err);
+        };
+        drop_bad_destinations(&pdf)?;
+        document.outlines()
+    })
+}
+
+/// Removes every outline destination that cannot be resolved, from the
+/// document in memory alone.
+fn drop_bad_destinations(pdf: &PdfDocument) -> Result<(), Error> {
+    let Some(outline) = pdf.catalog()?.get_dict("Outlines")? else {
+        return Ok(());
+    };
+    let mut entries = Vec::from_iter(outline.get_dict("First")?);
+    // Nothing says a broken outline does not go around in a circle.
+    let mut seen = HashSet::new();
+    while let Some(mut entry) = entries.pop() {
+        if !seen.insert(entry.as_indirect()?) {
+            continue;
+        }
+        if resolve_destination(pdf, &entry).is_err() {
+            entry.dict_delete("Dest")?;
+            entry.dict_delete("A")?;
+        }
+        entries.extend(entry.get_dict("Next")?);
+        entries.extend(entry.get_dict("First")?);
+    }
+    Ok(())
+}
+
+/// Looks up what MuPDF does for the destination of an outline `entry`, to
+/// fail where it would.
+fn resolve_destination(pdf: &PdfDocument, entry: &PdfObject) -> Result<(), Error> {
+    let destination = match (entry.get_dict("Dest")?, entry.get_dict("A")?) {
+        (Some(destination), _) => Some(destination),
+        // The other actions lead out of the document, where there is nothing
+        // to look up.
+        (None, Some(action)) => match action.get_dict("S")? {
+            Some(kind) if kind.as_name()? == b"GoTo" => action.get_dict("D")?,
+            _ => None,
+        },
+        (None, None) => None,
+    };
+    let Some(destination) = destination else {
+        return Ok(());
+    };
+    if destination.is_name()? || destination.is_string()? {
+        let name = if destination.is_name()? {
+            destination.as_name()?
+        } else {
+            destination.as_string()?.into_bytes()
+        };
+        let encoded: String = name.iter().map(|byte| format!("%{byte:02X}")).collect();
+        pdf.resolve_link(&format!("#nameddest={encoded}"))?;
+    } else if let Some(mut page) = destination.get_array(0)? {
+        if page.is_int()? {
+            page = pdf.find_page(page.as_int()?)?;
+        } else {
+            pdf.lookup_page_number(&page)?;
+        }
+        if page.is_dict()? {
+            page.page_ctm()?;
+        }
+    }
+    Ok(())
 }
 
 /// The links on `page`, or none if they cannot be read. A link within the
@@ -202,8 +319,9 @@ pub enum WorkerMessage {
     Render(RenderRequest),
     /// Render a page, or part of one, for the clipboard.
     Screenshot(ScreenshotRequest),
-    /// Drop every cached page. Sent when the document's tab goes to the
-    /// background, so tabs nobody is looking at do not hold on to pixels.
+    /// Drop every cached page, and every page asked for so far. Sent when the
+    /// document's tab goes to the background, so tabs nobody is looking at do
+    /// not hold on to pixels, nor render pages out of sight.
     ClearCache,
 }
 
@@ -250,8 +368,8 @@ pub fn capped_scale(width_pt: f32, height_pt: f32, scale: f32) -> f32 {
 }
 
 /// The document's file name, which names it in messages to the reader.
-fn display_name(path: &str) -> String {
-    Path::new(path).file_name().map_or_else(|| path.into(), |name| name.to_string_lossy().into())
+fn display_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
 /// The bytes a rendered page takes in memory.
@@ -268,7 +386,7 @@ pub fn buffer_bytes(width: u32, height: u32) -> usize {
 /// page is tagged with `doc`, because each open tab has a worker of its own
 /// and all of them report through the one window.
 pub fn spawn(
-    path: String,
+    path: PathBuf,
     doc: i32,
     window: Weak<MainWindow>,
     loaded: Sender<Loaded>,
@@ -284,15 +402,13 @@ pub fn spawn(
             let _ = loaded.send(Loaded { doc, result });
             let _ = window.upgrade_in_event_loop(|window| window.invoke_document_loaded());
         };
-        let opened = Document::open(&path)
-            .and_then(|document| read_info(&document).map(|info| (document, info)));
-        let document = match opened {
+        let document = match open(&path) {
             Ok((document, info)) => {
                 report(Ok(info));
                 document
             }
             Err(err) => {
-                report(Err(err.to_string()));
+                report(Err(err));
                 return;
             }
         };
@@ -343,6 +459,9 @@ pub fn spawn(
             let key = cache_key(&request);
 
             if failed.contains(&key) {
+                // The viewer forgets a failure when the zoom changes, so it is
+                // told again, but the reader has read the notice already.
+                push_failure(&window, doc, request.page);
                 continue;
             }
             if let Some(buffer) = cache.get(&key) {
@@ -366,11 +485,8 @@ pub fn spawn(
                 }
                 Err(err) => {
                     failed.insert(key);
-                    let (doc, page) = (doc, request.page);
-                    let _ = window.upgrade_in_event_loop(move |window| {
-                        window.invoke_page_failed(doc, page);
-                    });
-                    let number = page + 1;
+                    push_failure(&window, doc, request.page);
+                    let number = request.page + 1;
                     push_notice(
                         &window,
                         format!("Failed to render page {number} of {name}: {err}."),
@@ -384,7 +500,7 @@ pub fn spawn(
 }
 
 /// Takes one message off the worker's channel: queues a render or a
-/// screenshot, or empties the cache.
+/// screenshot, or empties the cache and the queue of renders.
 fn accept(
     message: WorkerMessage,
     pending: &mut Vec<RenderRequest>,
@@ -394,7 +510,10 @@ fn accept(
     match message {
         WorkerMessage::Render(request) => pending.push(request),
         WorkerMessage::Screenshot(request) => shots.push_back(request),
-        WorkerMessage::ClearCache => cache.clear(),
+        WorkerMessage::ClearCache => {
+            cache.clear();
+            pending.clear();
+        }
     }
 }
 
@@ -405,6 +524,11 @@ fn push_page(window: &Weak<MainWindow>, doc: i32, request: &RenderRequest, buffe
     let _ = window.upgrade_in_event_loop(move |window| {
         window.invoke_page_rendered(doc, page, scale, Image::from_rgb8(buffer));
     });
+}
+
+/// Tells the UI thread that a page failed to render.
+fn push_failure(window: &Weak<MainWindow>, doc: i32, page: i32) {
+    let _ = window.upgrade_in_event_loop(move |window| window.invoke_page_failed(doc, page));
 }
 
 /// A cookie published in the slot for the length of one render. Dropping it
@@ -573,8 +697,11 @@ fn picture(pixmap: &Pixmap) -> Picture {
     Picture { width, height, rgba }
 }
 
-/// Target width, in pixels, for sidebar page thumbnails.
+/// The box, in pixels, a sidebar page thumbnail is rendered to fit. The
+/// width decides for a page of ordinary proportions, and the height keeps
+/// that of a long strip from growing past any use, or past all memory.
 const THUMB_WIDTH: f32 = 150.0;
+const THUMB_HEIGHT: f32 = 300.0;
 
 /// The longer side, in pixels, of an embedded image's preview in the sidebar.
 const PREVIEW_PX: f32 = 160.0;
@@ -593,16 +720,25 @@ pub enum ThumbRequest {
 /// epoch-dropped), and each is rendered at most once. Results arrive via the
 /// window's `thumbnail-rendered` and `preview-rendered` callbacks, tagged
 /// with `doc` like the pages of [`spawn`].
-pub fn spawn_thumbnails(path: String, doc: i32, window: Weak<MainWindow>) -> Sender<ThumbRequest> {
+pub fn spawn_thumbnails(path: PathBuf, doc: i32, window: Weak<MainWindow>) -> Sender<ThumbRequest> {
     let (sender, receiver) = mpsc::channel::<ThumbRequest>();
     thread::spawn(move || {
         let name = display_name(&path);
         // The page renderer opens the same file and tells the reader when it
         // cannot, so a failure here is only logged.
-        let document = match Document::open(&path) {
+        let document = match Document::open(path.as_path()) {
             Ok(document) => document,
             Err(err) => {
-                eprintln!("Failed to open {name} for thumbnails: {err}.");
+                log!("Failed to open {name} for thumbnails: {err}.");
+                // The sidebar shows each thumbnail as on its way until it is
+                // told otherwise.
+                while let Ok(request) = receiver.recv() {
+                    if let ThumbRequest::Page(page) = request {
+                        let _ = window.upgrade_in_event_loop(move |window| {
+                            window.invoke_thumbnail_failed(doc, page);
+                        });
+                    }
+                }
                 return;
             }
         };
@@ -620,9 +756,7 @@ pub fn spawn_thumbnails(path: String, doc: i32, window: Weak<MainWindow>) -> Sen
                     }
                     Err(err) => {
                         let number = page + 1;
-                        eprintln!(
-                            "Failed to render the thumbnail of page {number} of {name}: {err}."
-                        );
+                        log!("Failed to render the thumbnail of page {number} of {name}: {err}.");
                         let _ = window.upgrade_in_event_loop(move |window| {
                             window.invoke_thumbnail_failed(doc, page);
                         });
@@ -642,7 +776,7 @@ pub fn spawn_thumbnails(path: String, doc: i32, window: Weak<MainWindow>) -> Sen
                         }
                         Err(err) => {
                             let number = page + 1;
-                            eprintln!(
+                            log!(
                                 "Failed to render a preview of image {} of page {number} of {name}: {err}.",
                                 ordinal + 1
                             );
@@ -683,9 +817,11 @@ fn render_preview(
 /// Renders one page at thumbnail size.
 fn render_thumbnail(document: &Document, page: i32) -> Result<PageBuffer, Error> {
     let page = document.load_page(page)?;
-    let width = page.bounds()?.width().max(1.0);
-    let scale = THUMB_WIDTH / width;
-    let matrix = Matrix::new_scale(scale, scale);
+    let bounds = page.bounds()?;
+    let (width, height) = (bounds.width().max(1.0), bounds.height().max(1.0));
+    let scale = (THUMB_WIDTH / width).min(THUMB_HEIGHT / height);
+    // However thin a strip gets, it needs a pixel to be drawn in.
+    let matrix = Matrix::new_scale(scale.max(1.0 / width), scale.max(1.0 / height));
     let pixmap = page.to_pixmap(&matrix, &Colorspace::device_rgb(), false, true)?;
     Ok(pixmap_to_buffer(&pixmap))
 }
@@ -779,13 +915,18 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
     use mupdf::pdf::PdfDocument;
     use mupdf::{Cookie, Size};
+    use slint::ComponentHandle;
 
     use super::{
         AbortSlot, LruCache, MAX_RENDER_PX, Registration, RenderControl, RenderRequest,
-        SCREENSHOT_DPI, ScreenshotRequest, Shot, capped_scale, render_page, render_screenshot,
-        screenshot_scale,
+        SCREENSHOT_DPI, ScreenshotRequest, Shot, THUMB_HEIGHT, THUMB_WIDTH, WorkerMessage,
+        capped_scale, render_page, render_screenshot, render_thumbnail, screenshot_scale,
     };
     use crate::search::Area;
 
@@ -851,6 +992,84 @@ mod tests {
         assert!(aborted(&control));
     }
 
+    /// The viewer forgets its failures when the zoom changes, so coming back
+    /// to a zoom at which a page has failed has to tell it again.
+    ///
+    /// The worker needs an event loop to report back, and the backend with one
+    /// goes on a thread of its own, where no other test has set another up.
+    #[test]
+    fn a_page_that_failed_is_reported_each_time_it_is_asked_for() {
+        let path =
+            std::env::temp_dir().join(format!("melkkipdf-failed-page-{}.pdf", std::process::id()));
+        let mut document = PdfDocument::new();
+        document.new_page(Size::A4).unwrap();
+        document.save(path.to_str().unwrap()).unwrap();
+
+        let file = path.clone();
+        let test = move || {
+            i_slint_backend_testing::init_integration_test_with_system_time();
+            let window = crate::MainWindow::new().unwrap();
+            let (loaded, _loads) = std::sync::mpsc::channel();
+            let (screenshots, _shots) = std::sync::mpsc::channel();
+            let (sender, _control) = super::spawn(file, 0, window.as_weak(), loaded, screenshots);
+            // The document has no second page, so rendering it fails. The first
+            // is asked for behind it, and its arrival ends the test.
+            let ask = move |generation: u64| {
+                for (page, prefetch) in [(1, false), (0, true)] {
+                    let request = RenderRequest { page, scale: 1.0, generation, prefetch };
+                    sender.send(WorkerMessage::Render(request)).unwrap();
+                }
+            };
+            ask(1);
+            let failures = Rc::new(Cell::new(0));
+            window.on_page_failed({
+                let failures = failures.clone();
+                move |_, page| {
+                    assert_eq!(page, 1);
+                    failures.set(failures.get() + 1);
+                }
+            });
+            let mut generation = 1;
+            window.on_page_rendered(move |_, _, _, _| {
+                if generation == 3 {
+                    slint::quit_event_loop().unwrap();
+                } else {
+                    generation += 1;
+                    ask(generation);
+                }
+            });
+            slint::run_event_loop_until_quit().unwrap();
+            failures.get()
+        };
+        let failures = std::thread::spawn(test).join();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(failures.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_tab_going_to_the_background_drops_what_was_asked_for() {
+        let mut pending = Vec::new();
+        let mut shots = VecDeque::new();
+        let mut cache = LruCache::new(100);
+        let mut accept = |message| super::accept(message, &mut pending, &mut shots, &mut cache);
+        let shot = ScreenshotRequest { page: 3, shot: Shot::Page };
+        for (page, prefetch) in [(0, false), (1, true)] {
+            let request = RenderRequest { page, scale: 1.0, generation: 1, prefetch };
+            accept(WorkerMessage::Render(request));
+        }
+        accept(WorkerMessage::Screenshot(shot));
+        accept(WorkerMessage::ClearCache);
+        accept(WorkerMessage::Render(RenderRequest {
+            page: 2,
+            scale: 1.0,
+            generation: 2,
+            prefetch: false,
+        }));
+        assert_eq!(pending.iter().map(|request| request.page).collect::<Vec<_>>(), [2]);
+        // The reader is still waiting for the screenshot.
+        assert_eq!(shots, [shot]);
+    }
+
     #[test]
     fn a_scale_within_the_limit_is_kept() {
         assert_eq!(capped_scale(600.0, 800.0, 2.0), 2.0);
@@ -870,6 +1089,22 @@ mod tests {
         let buffer = render_page(&document, 0, 30.0, &Cookie::new().unwrap()).unwrap();
         assert_eq!(buffer.height(), MAX_RENDER_PX as u32);
         assert!(buffer.width() < buffer.height());
+    }
+
+    #[test]
+    fn a_thumbnail_fits_its_box_whatever_the_shape_of_the_page() {
+        let mut document = PdfDocument::new();
+        document.new_page(Size::A4).unwrap();
+        document.new_page(Size::new(10.0, 14400.0)).unwrap();
+        document.new_page(Size::new(14400.0, 10.0)).unwrap();
+        document.new_page(Size::new(1.0, 1_000_000.0)).unwrap();
+        for page in 0..4 {
+            let buffer = render_thumbnail(&document, page).unwrap();
+            let (width, height) = (buffer.width() as f32, buffer.height() as f32);
+            assert!(width <= THUMB_WIDTH && height <= THUMB_HEIGHT, "{width}x{height}");
+            assert!(width >= 1.0 && height >= 1.0, "{width}x{height}");
+        }
+        assert_eq!(render_thumbnail(&document, 0).unwrap().width() as f32, THUMB_WIDTH);
     }
 
     #[test]

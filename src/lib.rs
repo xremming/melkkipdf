@@ -4,15 +4,21 @@
 //! [`Viewer`]; the `testing` feature exposes a headless [`testing::Harness`] that
 //! drives it without an event loop for integration tests.
 
+// First, as its macro is only seen by the modules after it.
+#[macro_use]
+mod log;
+
 #[cfg(unix)]
 mod clipboard;
 mod color;
 mod images;
 mod instance;
+mod keys;
 mod links;
 #[cfg(target_os = "macos")]
 mod macos;
 mod opener;
+mod reading;
 mod render;
 mod screenshot;
 mod search;
@@ -23,11 +29,12 @@ mod viewer;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
@@ -41,6 +48,8 @@ use search::{IndexHandle, Indexed};
 use semantic::{Vectorized, Vectorizer};
 use settings::{Bookmark, PALETTE, SHAPES, Session, Shape, Store};
 
+use viewer::Whereabouts;
+
 pub use render::ThumbRequest;
 pub use viewer::{FitMode, ImageFilters, SearchMode, Spread, ViewSettings, Viewer, Workers};
 
@@ -49,6 +58,9 @@ slint::include_modules!();
 /// How often changes are written out between the explicit save points, which
 /// bounds what a crash or a killed process can lose.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How long closing waits for the last save, which a slow disk or another
+/// viewer may hold up.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a problem stays on screen, long enough to read a sentence or two.
 const NOTICE_DURATION: Duration = Duration::from_secs(8);
 
@@ -104,9 +116,30 @@ impl FileDrag {
 /// viewer to take over its channel.
 struct Loading {
     /// The path as it was asked for, which the messages about it name.
-    path: String,
+    path: PathBuf,
     pages: Sender<WorkerMessage>,
     control: RenderControl,
+}
+
+/// What tells one version of a file from the next: a program that saves over a
+/// file either writes a new one in its place or changes this one's time.
+#[derive(PartialEq)]
+struct FileVersion {
+    inode: u64,
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileVersion {
+    /// The version of the file at `path`, or `None` if there is none.
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
 }
 
 /// One open document: its viewer, plus what the window shows for it outside
@@ -118,13 +151,22 @@ struct Tab {
     path: PathBuf,
     title: SharedString,
     /// The document's viewer, or `None` while the document is still being
-    /// read, which takes a while for a long one.
+    /// read, which takes a while for a long one, or waits to be: a tab from
+    /// last time is only read once it is shown.
     viewer: Option<Rc<Viewer>>,
     outline: ModelRc<OutlineItem>,
     /// The reader's flags on the page edge, which the store remembers.
     bookmarks: Rc<VecModel<BookmarkFlag>>,
     /// The page a bookmark jump left, which Tab flips back to.
     return_page: Option<usize>,
+    /// The file as it was when its workers were set to read it.
+    version: Option<FileVersion>,
+    /// Where the reader was when the document began to be read again, to be
+    /// taken back to once it is shown.
+    resume: Option<Whereabouts>,
+    /// What the reader was searching for when the document began to be read
+    /// again, until it has been.
+    search: Option<(SharedString, SearchMode)>,
     /// The worker reading the document, until it has.
     loading: Option<Loading>,
     /// The indexer reading the document's text for search, which stops when
@@ -252,54 +294,159 @@ impl App {
         }
     }
 
-    /// Opens `path` in a new tab and shows it, returning the tab's index. A
-    /// document that already has a tab is shown there instead, since a second
-    /// copy would only split the reading position between two tabs.
+    /// Opens `path` in a new tab and shows it. A document that already has a
+    /// tab is shown there instead, since a second copy would only split the
+    /// reading position between two tabs.
     ///
     /// The document is read on its worker thread, so a long one does not
     /// freeze the window, and the tab says it is loading until the worker
     /// reports back (see [`App::receive_loads`]). A document that cannot be
     /// read then has its tab closed and the error shown.
-    pub(crate) fn open(&self, path: String) -> Option<usize> {
-        let window = self.window.upgrade()?;
-
-        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
+    ///
+    /// A document whose file has changed since it was read, as one exported
+    /// again has, is read again in its tab.
+    pub(crate) fn open(&self, path: PathBuf) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if let Some(index) = self.find(&canonical) {
-            self.select(index);
-            return Some(index);
+            if self.changed_on_disk(index) {
+                self.reload(index, path);
+            } else {
+                self.select(index);
+            }
+            return;
         }
 
-        let title = Path::new(&path)
-            .file_name()
-            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
-        let id = self.allocate_id();
-        let (pages, control) = render::spawn(
-            path.clone(),
-            id,
-            window.as_weak(),
-            self.load_sender.clone(),
-            self.shot_sender.clone(),
-        );
-        let bookmarks = self.stored_bookmarks(&canonical);
-        Some(self.add_tab(Tab {
-            id,
-            path: canonical,
-            title: title.into(),
+        self.store.borrow_mut().refresh(&canonical);
+        let index = self.add_waiting_tab(canonical, tab_title(&path));
+        // The tab comes back at its place even if reading the document takes the
+        // viewer down, unless that happens before this is done.
+        self.save();
+        self.load(index, path);
+        self.select(index);
+    }
+
+    /// Adds a tab for the document at the canonical `path`, which is read
+    /// once [`App::load`] is called on it, by [`App::show`] at the latest.
+    fn add_waiting_tab(&self, path: PathBuf, title: SharedString) -> usize {
+        let bookmarks = self.stored_bookmarks(&path);
+        self.add_tab(Tab {
+            id: self.allocate_id(),
+            path,
+            title,
             viewer: None,
             outline: ModelRc::default(),
             bookmarks,
             return_page: None,
-            loading: Some(Loading { path, pages, control }),
+            version: None,
+            resume: None,
+            search: None,
+            loading: None,
             indexer: None,
             cataloguer: None,
-        }))
+        })
+    }
+
+    /// Whether the document of the tab at `index` has been read, or is being,
+    /// from another version of its file than the one there now. One that has
+    /// gone has no newer version to read.
+    fn changed_on_disk(&self, index: usize) -> bool {
+        let tabs = self.tabs.borrow();
+        let tab = &tabs[index];
+        tab.version.is_some()
+            && FileVersion::of(&tab.path).is_some_and(|now| tab.version != Some(now))
+    }
+
+    /// Reads the document of the tab at `index` again from `path` and shows
+    /// it, in the view and at the place it is in now, with the search it has.
+    /// Everything that was read from the old file goes, as its workers would
+    /// go on reading the new one where the old one had its pages.
+    fn reload(&self, index: usize, path: PathBuf) {
+        let viewer = {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[index];
+            // What the old workers still send goes by the old id, and so
+            // nowhere.
+            tab.id = self.allocate_id();
+            tab.outline = ModelRc::default();
+            tab.indexer = None;
+            tab.cataloguer = None;
+            if let Some(viewer) = &tab.viewer {
+                tab.resume = Some(viewer.whereabouts());
+                tab.search = Some(viewer.search());
+            }
+            tab.viewer.take().map(|viewer| (viewer, tab.path.clone()))
+        };
+        if let Some((viewer, canonical)) = viewer {
+            self.store.borrow_mut().update(&canonical, viewer.settings());
+            viewer.deactivate();
+        }
+        self.save();
+        self.load(index, path);
+        self.show(index);
+    }
+
+    /// Starts reading the document of the tab at `index`, by the `path` it
+    /// was asked for.
+    ///
+    /// That is noted on disk before any of it is read, until all of it has been
+    /// (see [`App::note_read`]). MuPDF is C, and a broken document can take the
+    /// whole process down, which nothing here gets to handle. The next start
+    /// then knows not to go straight back to it.
+    fn load(&self, index: usize, path: PathBuf) {
+        let (id, canonical) = {
+            let tab = &self.tabs.borrow()[index];
+            (tab.id, tab.path.clone())
+        };
+        let notice = self.crash_notice();
+        self.store.borrow_mut().reading.start(&canonical);
+        // Taken before the worker opens the file, so a change in between is
+        // one too many read rather than one missed.
+        let version = FileVersion::of(&canonical);
+        let (pages, control) = render::spawn(
+            path.clone(),
+            id,
+            self.window.clone(),
+            self.load_sender.clone(),
+            self.shot_sender.clone(),
+        );
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs[index].version = version;
+            tabs[index].loading = Some(Loading { path, pages, control });
+        }
+        // The notice that it was not opened may still be up, as when it was
+        // asked for on the command line.
+        if let Some((window, notice)) = self.window.upgrade().zip(notice)
+            && window.get_notice() == notice
+        {
+            window.set_notice(self.crash_notice().unwrap_or_default().into());
+        }
+    }
+
+    /// Notes that the document `doc` has been read, once its indexer and its
+    /// cataloguer have both been through every page.
+    fn note_read(&self, doc: i32) {
+        let path = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == doc)
+            .filter(|tab| {
+                tab.viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.text_indexed() && viewer.images_catalogued())
+            })
+            .map(|tab| tab.path.clone());
+        if let Some(path) = path {
+            self.store.borrow_mut().reading.finish(&path);
+        }
     }
 
     /// The flags of the document at `path` as the store remembers them, with
     /// no outline yet to name them after.
     fn stored_bookmarks(&self, path: &Path) -> Rc<VecModel<BookmarkFlag>> {
         let bookmarks = self.store.borrow().bookmarks(path);
-        Rc::new(VecModel::from(flags(&bookmarks, &ModelRc::default())))
+        Rc::new(VecModel::from(flags(&bookmarks, &ModelRc::default(), None)))
     }
 
     /// Takes in every document whose worker has finished reading it.
@@ -325,12 +472,15 @@ impl App {
         let info = match loaded.result {
             Ok(info) if !info.pages_pt.is_empty() => info,
             Ok(_) => {
-                self.notify(&format!("Failed to open {}, which has no pages.", loading.path));
+                self.notify(&format!(
+                    "Failed to open {}, which has no pages.",
+                    loading.path.display()
+                ));
                 self.close(index);
                 return;
             }
             Err(err) => {
-                self.notify(&format!("Failed to open {}: {err}.", loading.path));
+                self.notify(&format!("Failed to open {}: {err}.", loading.path.display()));
                 self.close(index);
                 return;
             }
@@ -363,21 +513,42 @@ impl App {
             vectorizer: self.vectorizer(loaded.doc),
         };
         let path = self.tabs.borrow()[index].path.clone();
+        let pages = info.pages_pt.len();
         let viewer = self.make_viewer(&window, &path, info.pages_pt, workers);
         viewer.set_links(info.links);
         viewer.set_outline_pages(outline.iter().map(|item| item.page).collect());
         {
             let mut tabs = self.tabs.borrow_mut();
             let tab = &mut tabs[index];
-            tab.viewer = Some(viewer);
+            tab.viewer = Some(viewer.clone());
             tab.outline = ModelRc::new(VecModel::from(outline));
             tab.indexer = Some(indexer);
             tab.cataloguer = Some(cataloguer);
             // The flags were shown before the outline arrived to name them.
             let bookmarks = self.store.borrow().bookmarks(&tab.path);
-            tab.bookmarks.set_vec(flags(&bookmarks, &tab.outline));
+            tab.bookmarks.set_vec(flags(&bookmarks, &tab.outline, Some(pages)));
+            // Read again, the document may have lost the page.
+            tab.return_page = tab.return_page.filter(|&page| page < pages);
         }
-        if self.active.get() == Some(index) {
+        let shown = self.active.get() == Some(index);
+        let kept = self.tabs.borrow_mut()[index].search.take();
+        // The search field works while the tab is loading, and showing the
+        // viewer puts the viewer's own query in it.
+        let (query, mode) = if shown {
+            let mode = SearchMode::from_index(window.get_search_mode()).unwrap_or_default();
+            (window.get_search_text(), mode)
+        } else {
+            kept.clone().unwrap_or_default()
+        };
+        if kept.is_some_and(|kept| kept == (query.clone(), mode)) {
+            viewer.resume_search(&query, mode);
+        } else {
+            viewer.set_search_mode(mode);
+            if !query.is_empty() {
+                viewer.search_edited(&query);
+            }
+        }
+        if shown {
             self.show(index);
         }
     }
@@ -401,21 +572,27 @@ impl App {
     ) -> Option<usize> {
         let window = self.window.upgrade()?;
         let id = self.allocate_id();
+        let pages = pages_pt.len();
         let viewer = self.make_viewer(&window, &path, pages_pt, spawn(id));
         viewer.set_outline_pages(outline.iter().map(|item| item.page).collect());
         let bookmarks = self.store.borrow().bookmarks(&path);
-        Some(self.add_tab(Tab {
+        let index = self.add_tab(Tab {
             id,
             path,
             title,
             viewer: Some(viewer),
-            bookmarks: Rc::new(VecModel::from(flags(&bookmarks, &outline))),
+            bookmarks: Rc::new(VecModel::from(flags(&bookmarks, &outline, Some(pages)))),
             outline,
             return_page: None,
+            version: None,
+            resume: None,
+            search: None,
             loading: None,
             indexer: None,
             cataloguer: None,
-        }))
+        });
+        self.select(index);
+        Some(index)
     }
 
     /// Takes in the text every document's indexer has read since last time.
@@ -428,8 +605,14 @@ impl App {
     /// Hands pages an indexer has read to its document's viewer. A tab closed
     /// since has nothing to take them.
     pub(crate) fn take_indexed(&self, indexed: Indexed) {
-        let Indexed { doc, first_page, pages } = indexed;
-        self.with_document(doc, |viewer| viewer.on_text_indexed(first_page, pages));
+        let Indexed { doc, first_page, pages, ended } = indexed;
+        self.with_document(doc, |viewer| {
+            viewer.on_text_indexed(first_page, pages);
+            if ended {
+                viewer.on_indexer_ended();
+            }
+        });
+        self.note_read(doc);
     }
 
     /// Takes in the images every document's cataloguer has read since last
@@ -442,8 +625,14 @@ impl App {
 
     /// Hands pages a cataloguer has read to its document's viewer.
     pub(crate) fn take_catalogued(&self, catalogued: Catalogued) {
-        let Catalogued { doc, first_page, pages } = catalogued;
-        self.with_document(doc, |viewer| viewer.on_catalogued(first_page, pages));
+        let Catalogued { doc, first_page, pages, ended } = catalogued;
+        self.with_document(doc, |viewer| {
+            viewer.on_catalogued(first_page, pages);
+            if ended {
+                viewer.on_cataloguer_ended();
+            }
+        });
+        self.note_read(doc);
     }
 
     /// Sets which images every document's list leaves out and gathers,
@@ -519,18 +708,13 @@ impl App {
         id
     }
 
-    /// Appends `tab` after the last one and shows it, as a browser does with a
-    /// new tab.
+    /// Appends `tab` after the last one, as a browser does with a new tab, and
+    /// returns its index.
     fn add_tab(&self, tab: Tab) -> usize {
-        let title = tab.title.clone();
-        let index = {
-            let mut tabs = self.tabs.borrow_mut();
-            tabs.push(tab);
-            tabs.len() - 1
-        };
-        self.titles.push(title);
-        self.select(index);
-        index
+        self.titles.push(tab.title.clone());
+        let mut tabs = self.tabs.borrow_mut();
+        tabs.push(tab);
+        tabs.len() - 1
     }
 
     /// Shows the tab at `index`, unless it is already shown.
@@ -541,19 +725,23 @@ impl App {
     }
 
     /// Shows the tab at `index`, handing the window over to its viewer, or
-    /// saying that its document is loading.
+    /// saying that its document is loading, which it starts to now if the tab
+    /// has been waiting to be shown.
     fn show(&self, index: usize) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let Some((viewer, outline, bookmarks, return_page, title)) =
+        let Some((waiting, viewer, outline, bookmarks, return_page, title, search)) =
             self.tabs.borrow().get(index).map(|tab| {
+                let waiting = tab.viewer.is_none() && tab.loading.is_none();
                 (
+                    waiting.then(|| tab.path.clone()),
                     tab.viewer.clone(),
                     tab.outline.clone(),
                     tab.bookmarks.clone(),
                     tab.return_page,
                     tab.title.clone(),
+                    tab.search.clone(),
                 )
             })
         else {
@@ -574,6 +762,14 @@ impl App {
         window.set_doc_title(title.clone());
         let Some(viewer) = viewer else {
             Self::clear_document(&window, &format!("Loading {title}…"));
+            if let Some((query, mode)) = search {
+                window.set_search_text(query);
+                window.set_search_mode(mode.index());
+            }
+            if let Some(path) = waiting {
+                self.store.borrow_mut().refresh(&path);
+                self.load(index, path);
+            }
             return;
         };
         viewer.activate();
@@ -581,6 +777,10 @@ impl App {
         let (width, height) = self.viewport.get();
         if width > 0.0 && height > 0.0 {
             viewer.set_viewport(width, height);
+            let resume = self.tabs.borrow_mut()[index].resume.take();
+            if let Some(whereabouts) = resume {
+                viewer.resume(whereabouts);
+            }
         }
     }
 
@@ -597,7 +797,7 @@ impl App {
             tabs.remove(index)
         };
         self.titles.remove(index);
-        let remaining = self.tabs.borrow().len();
+        self.store.borrow_mut().reading.close(&removed.path);
         // Taken now, while the viewer is still here to ask. A document that
         // never finished loading has nothing new to remember.
         if let Some(viewer) = &removed.viewer {
@@ -610,10 +810,9 @@ impl App {
                     viewer.deactivate();
                 }
                 self.active.set(None);
-                if remaining == 0 {
-                    self.show_empty();
-                } else {
-                    self.select(index.min(remaining - 1));
+                match self.neighbour(index) {
+                    Some(neighbour) => self.select(neighbour),
+                    None => self.show_empty(),
                 }
             }
             Some(active) if active > index => {
@@ -625,6 +824,61 @@ impl App {
             _ => {}
         }
         self.save();
+    }
+
+    /// The tab to show in place of the one that was at `index`: the one after
+    /// it, which is there now, or else the one before.
+    fn neighbour(&self, index: usize) -> Option<usize> {
+        let tabs = self.tabs.borrow();
+        let safe = |&at: &usize| !self.left_unread(&tabs[at]);
+        (index..tabs.len()).find(safe).or_else(|| (0..index.min(tabs.len())).rev().find(safe))
+    }
+
+    /// Shows the next (`dir > 0`) or previous tab, round from one end to the
+    /// other.
+    pub(crate) fn cycle(&self, dir: i32) {
+        let next = {
+            let tabs = self.tabs.borrow();
+            let count = tabs.len();
+            // With no tab shown, the next is the first and the previous the
+            // last.
+            let from = self.active.get().unwrap_or(if dir < 0 { 0 } else { count.max(1) - 1 });
+            (1..=count)
+                .map(|step| (from + if dir < 0 { count - step } else { step }) % count)
+                .find(|&at| !self.left_unread(&tabs[at]))
+        };
+        if let Some(next) = next {
+            self.select(next);
+        }
+    }
+
+    /// Whether `tab` is left unread because the viewer crashed on its document.
+    /// Whatever goes from tab to tab passes it over, since showing it would
+    /// read it, which is for the reader to ask for.
+    fn left_unread(&self, tab: &Tab) -> bool {
+        tab.viewer.is_none()
+            && tab.loading.is_none()
+            && self.store.borrow().reading.crashed_on(&tab.path)
+    }
+
+    /// What the reader is told about the tabs left unread, if there are any.
+    fn crash_notice(&self) -> Option<String> {
+        let tabs = self.tabs.borrow();
+        let unread: Vec<&str> =
+            tabs.iter().filter(|tab| self.left_unread(tab)).map(|tab| tab.title.as_str()).collect();
+        let (last, others) = unread.split_last()?;
+        Some(if others.is_empty() {
+            format!(
+                "MelkkiPDF closed unexpectedly while reading {last}, so it was not opened again. \
+                 Select its tab to try once more."
+            )
+        } else {
+            format!(
+                "MelkkiPDF closed unexpectedly while reading {} and {last}, so they were not \
+                 opened again. Select a tab to try once more.",
+                others.join(", ")
+            )
+        })
     }
 
     /// Moves the tab at `from` to `to`, shifting the tabs between them over by
@@ -708,7 +962,8 @@ impl App {
     fn set_flags(&self, index: usize, bookmarks: &[Bookmark]) {
         let tabs = self.tabs.borrow();
         let tab = &tabs[index];
-        tab.bookmarks.set_vec(flags(bookmarks, &tab.outline));
+        let pages = tab.viewer.as_ref().map(|viewer| viewer.page_count());
+        tab.bookmarks.set_vec(flags(bookmarks, &tab.outline, pages));
     }
 
     /// Goes to the flagged `page`, leaving the page being read as the place
@@ -846,9 +1101,15 @@ impl App {
         }
     }
 
-    /// Records every open tab's view and the tabs themselves, then writes them
-    /// out if anything changed since the last save.
+    /// Records every open tab's view and the tabs themselves, then has them
+    /// written out if anything changed since the last save.
     pub(crate) fn save(&self) {
+        self.record();
+        self.store.borrow_mut().save();
+    }
+
+    /// Records every open tab's view and the tabs themselves in the store.
+    fn record(&self) {
         let open: Vec<(PathBuf, Option<ViewSettings>)> = self
             .tabs
             .borrow()
@@ -866,28 +1127,56 @@ impl App {
             }
         }
         store.set_session(session);
-        if let Err(err) = store.save() {
-            eprintln!("Failed to save settings: {err}.");
-        }
     }
 
-    /// Reopens the tabs that were open when the app last closed and shows the
-    /// one that was active. A document that has since gone is skipped.
+    /// Writes out what is remembered as the app closes, and waits for it.
+    /// Whatever was still being read did not crash it.
+    pub(crate) fn quit(&self) {
+        self.record();
+        let mut store = self.store.borrow_mut();
+        store.reading.quit();
+        store.close(QUIT_TIMEOUT);
+    }
+
+    /// Brings back the tabs that were open when the app last closed and shows
+    /// the one that was active. A document that has since gone is skipped,
+    /// and if it was the one shown, its neighbour is instead.
+    ///
+    /// Only the document shown is read. Reading them all would keep every
+    /// core busy at each start with books that may not be looked at, so each
+    /// other tab is read the first time it is shown. A document that was being
+    /// read when the app crashed is not the one shown, or the app might never
+    /// start again, and the reader is told why.
     pub(crate) fn restore_session(&self) {
         let session = self.store.borrow().session();
         let mut active = None;
         for (index, path) in session.tabs.iter().enumerate() {
-            if !path.exists() {
-                eprintln!("Not reopening {}, which no longer exists.", path.display());
-                continue;
-            }
-            let opened = self.open(path.to_string_lossy().into_owned());
             if session.active == Some(index) {
-                active = opened;
+                active = Some(self.tabs.borrow().len());
+            }
+            let Ok(path) = std::fs::canonicalize(path) else {
+                log!("Not reopening {}, which no longer exists.", path.display());
+                continue;
+            };
+            let title = tab_title(&path);
+            self.add_waiting_tab(path, title);
+        }
+        // Reading a document does not wait for its tab to be saved, so one that
+        // crashed the app right away may not be among them.
+        let crashed = self.store.borrow().reading.crashed();
+        for path in crashed.into_iter().filter(|path| self.find(path).is_none()) {
+            if path.exists() {
+                let title = tab_title(&path);
+                self.add_waiting_tab(path, title);
+            } else {
+                self.store.borrow_mut().reading.close(&path);
             }
         }
-        if let Some(active) = active {
+        if let Some(active) = active.and_then(|index| self.neighbour(index)) {
             self.select(active);
+        }
+        if let Some(notice) = self.crash_notice() {
+            self.notify(&notice);
         }
     }
 
@@ -895,7 +1184,7 @@ impl App {
     /// to open, and logs it. The message goes away by itself after a while, or
     /// when clicked, and a newer one replaces it.
     pub(crate) fn notify(&self, message: &str) {
-        eprintln!("{message}");
+        log!("{message}");
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -921,7 +1210,8 @@ impl App {
         Self::clear_document(&window, "Open a PDF to get started.");
     }
 
-    /// Shows no pages, only `status` in their place, and nothing to search.
+    /// Shows no pages, only `status` in their place, and nothing to search
+    /// or list.
     fn clear_document(window: &MainWindow, status: &str) {
         window.set_rows(ModelRc::default());
         window.set_thumb_rows(ModelRc::default());
@@ -932,8 +1222,13 @@ impl App {
         window.set_status(status.into());
         window.set_search_results(ModelRc::default());
         window.set_search_text(SharedString::new());
+        window.set_search_mode(SearchMode::default().index());
         window.set_search_status(SharedString::new());
         window.set_search_current(-1);
+        window.set_images_ready(false);
+        window.set_image_status(SharedString::new());
+        window.set_small_images_hidden(0);
+        window.set_image_current(-1);
     }
 
     /// Highlights the window while files are dragged over it, and opens each
@@ -964,7 +1259,7 @@ impl App {
                         if let Some(app) = app.upgrade() {
                             let dropped = std::mem::take(&mut *app.dropped.borrow_mut());
                             for path in dropped {
-                                app.open(path.to_string_lossy().into_owned());
+                                app.open(path);
                             }
                         }
                     });
@@ -973,10 +1268,11 @@ impl App {
         }
     }
 
-    /// Opens each document another instance was asked to open in a new tab,
-    /// and brings the window forward, since the reader has just asked for it.
+    /// Opens each document another instance, or on macOS this one, was asked
+    /// to open in a new tab, and brings the window forward, out of the Dock if
+    /// it is there, since the reader has just asked for it.
     /// Asking with no documents only brings the window forward.
-    pub(crate) fn open_requested(&self, paths: Vec<String>) {
+    pub(crate) fn open_requested(&self, paths: Vec<PathBuf>) {
         for path in paths {
             self.open(path);
         }
@@ -1003,7 +1299,7 @@ impl App {
             );
             let file = dialog.set_title("Open Document").pick_file().await;
             if let Some(file) = file {
-                app.open(file.path().to_string_lossy().into_owned());
+                app.open(file.path().to_path_buf());
             }
         });
     }
@@ -1020,12 +1316,13 @@ fn sync_text_input(window: &MainWindow) {
 /// `paths` (or an empty window with the open button when there are none) and
 /// runs the event loop until the window closes. When the viewer is already
 /// running, `paths` open as tabs in its window instead.
-pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
+pub fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
-    let listener = match instance::claim(&paths) {
-        instance::Claim::First(listener) => Some(listener),
+    let (listener, beside) = match instance::claim(&paths) {
+        instance::Claim::First(listener) => (Some(listener), false),
         instance::Claim::Forwarded => return Ok(()),
-        instance::Claim::Alone => None,
+        instance::Claim::Beside => (None, true),
+        instance::Claim::Alone => (None, false),
     };
 
     let window = MainWindow::new()?;
@@ -1036,21 +1333,29 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
     // when the window is actually shown, so setting it here is in time.
     slint::set_xdg_app_id("io.github.xremming.MelkkiPDF")?;
 
+    let mut store = Store::open_default();
+    if beside {
+        store.leave_session();
+    }
     let app = App::new(
         &window,
-        Store::open_default(),
+        store,
         Clipboard::system(),
         Opener::system(),
         semantic::EmbeddingModel::locate(),
     );
 
     #[cfg(target_os = "macos")]
-    macos::on_open_document({
-        let app = app.clone();
-        move |path| {
-            app.open(path.to_string_lossy().into_owned());
-        }
-    });
+    macos::handle_app_events(
+        {
+            let app = app.clone();
+            move |path| app.open_requested(vec![path])
+        },
+        {
+            let app = app.clone();
+            move || app.quit()
+        },
+    );
 
     #[cfg(target_os = "macos")]
     window.on_text_input_changed({
@@ -1068,17 +1373,42 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
     // touch area under the pointer, which would leave it to whichever of the
     // window's many is there, while here one place sees it wherever it is.
     // Neither the press nor the release goes on to Slint, so nothing under
-    // the pointer takes it as the start of a drag.
+    // the pointer takes it as the start of a drag. A key that types no Latin
+    // letter goes to Slint as the one a shortcut knows it by (see `keys`), in
+    // place of the press it stands for. And only winit tells how many
+    // fingers there are, and a touch the system took away from a tap.
     window.window().on_winit_window_event({
         let app = Rc::downgrade(&app);
-        #[cfg(target_os = "macos")]
         let window = window.as_weak();
-        move |_, event| {
+        let mut command = false;
+        let mut fingers = Vec::new();
+        move |slint_window, event| {
             // AppKit takes the window for a text field each time it becomes
             // the active one, once this event is through.
             #[cfg(target_os = "macos")]
             if let winit::event::WindowEvent::Focused(true) = event {
                 let _ = window.upgrade_in_event_loop(|window| sync_text_input(&window));
+            }
+            match event {
+                winit::event::WindowEvent::ModifiersChanged(modifiers) => {
+                    command = keys::command_held(modifiers.state());
+                }
+                // A synthetic press is only a key found held as the window
+                // got the focus, which Slint ignores.
+                winit::event::WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                    let typing = window.upgrade().is_some_and(|w| w.get_text_input_active());
+                    if let Some(press) = keys::shortcut_press(event, command, typing) {
+                        slint_window.dispatch_event(press);
+                        return EventResult::PreventDefault;
+                    }
+                }
+                winit::event::WindowEvent::Touch(touch) => {
+                    if let Some(window) = window.upgrade() {
+                        let finger = (touch.device_id, touch.id);
+                        follow_touch(&window, &mut fingers, finger, touch.phase);
+                    }
+                }
+                _ => {}
             }
             let Some(app) = app.upgrade() else {
                 return EventResult::Propagate;
@@ -1106,12 +1436,12 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
 
     #[cfg(unix)]
     if let Some(listener) = listener {
-        let (requests, received) = mpsc::channel();
+        let (requests, received) = mpsc::channel::<instance::Request>();
         window.on_documents_requested({
             let app = app.clone();
             move || {
-                while let Ok(paths) = received.try_recv() {
-                    app.open_requested(paths);
+                while let Ok(request) = received.try_recv() {
+                    request.take(|paths| app.open_requested(paths));
                 }
             }
         });
@@ -1131,9 +1461,42 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
         }
     });
 
-    window.run()?;
-    app.save();
-    Ok(())
+    let closed = window.run();
+    // Losing the display ends the loop with an error, but is no crash either.
+    app.quit();
+    Ok(closed?)
+}
+
+/// Tells the window what a finger did, before Slint hears of it. Slint says
+/// neither how many there are nor that the system took a touch away, which it
+/// reports as the finger lifting, and so as a tap on the link under it.
+///
+/// `fingers` are the ones on the screen, wherever in the window they landed.
+/// They are kept by what winit calls them rather than counted, because it does
+/// not say that a finger lifted when the touchscreen itself went away, and a
+/// count would never come down to none again.
+fn follow_touch<Finger: PartialEq>(
+    window: &MainWindow,
+    fingers: &mut Vec<Finger>,
+    finger: Finger,
+    phase: winit::event::TouchPhase,
+) {
+    if phase != winit::event::TouchPhase::Moved {
+        fingers.retain(|other| *other != finger);
+    }
+    match phase {
+        winit::event::TouchPhase::Started => {
+            window.invoke_finger_landed(fingers.is_empty());
+            fingers.push(finger);
+        }
+        winit::event::TouchPhase::Cancelled => window.invoke_finger_taken(),
+        winit::event::TouchPhase::Moved | winit::event::TouchPhase::Ended => {}
+    }
+}
+
+/// What the tab of the document at `path` is called: its file name.
+fn tab_title(path: &Path) -> SharedString {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().as_ref().into()
 }
 
 /// A row, page or tab index from the window, which Slint passes as a signed
@@ -1151,15 +1514,25 @@ const FLAG_MIN_LIGHTNESS: f64 = 0.6;
 /// The flags to draw for `bookmarks`, each named after the last entry of
 /// `outline` that starts on or before its page, since a flag has no name of
 /// its own and the heading is what the reader knows the page by.
-fn flags(bookmarks: &[Bookmark], outline: &ModelRc<OutlineItem>) -> Vec<BookmarkFlag> {
-    let pages: Vec<i32> = outline.iter().map(|item| item.page).collect();
+///
+/// Bookmarks past the last of the document's `pages`, once it is known how
+/// many there are, get no flag: there is no page to hang it on or to go to.
+/// They stay in the store, in case the document was only replaced by a
+/// shorter version for a while.
+fn flags(
+    bookmarks: &[Bookmark],
+    outline: &ModelRc<OutlineItem>,
+    pages: Option<usize>,
+) -> Vec<BookmarkFlag> {
+    let headings: Vec<i32> = outline.iter().map(|item| item.page).collect();
     bookmarks
         .iter()
+        .filter(|bookmark| pages.is_none_or(|pages| bookmark.page < pages))
         .map(|bookmark| {
             let page = bookmark.page as i32;
             // The first heading the page belongs to names it, as reading it
             // begins there.
-            let heading = viewer::headings_for(&pages, &[page])
+            let heading = viewer::headings_for(&headings, &[page])
                 .first()
                 .and_then(|&index| outline.row_data(index))
                 .map(|item| item.title.trim().to_owned())
@@ -1290,6 +1663,10 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<App>) {
                 app.select(tab);
             }
         }
+    });
+    window.on_cycle_tabs({
+        let app = app.clone();
+        move |dir| app.cycle(dir)
     });
     window.on_close_tab({
         let app = app.clone();
@@ -1464,6 +1841,19 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<App>) {
                 app.follow_link(link);
             }
         }
+    });
+    window.on_select_cancel({
+        let app = app.clone();
+        move || {
+            app.with_viewer(|v| {
+                v.capture_cancel();
+                v.select_cancel();
+            })
+        }
+    });
+    window.on_drag_over({
+        let app = app.clone();
+        move |x, y| app.with_viewer(|v| v.drag_over(x, y))
     });
     // The pointer over a page, or gone from it, for the cursor to show a
     // link under it.

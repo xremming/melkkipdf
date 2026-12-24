@@ -278,6 +278,104 @@ fn b_steps_through_the_flags_and_wraps_around() {
     assert_eq!(t.window.get_current_page(), 16);
 }
 
+/// A shown window with a deck of 40 slides, of which more than two fit the
+/// view, so the last two can never reach the top of it.
+fn shown_deck() -> Tabs {
+    let t = tabs();
+    t.window.window().set_size(slint::LogicalSize::new(1000.0, 900.0));
+    t.window.show().unwrap();
+    t.open_sized("deck.pdf", 40, 800.0, 300.0);
+    pump(&t);
+    t
+}
+
+/// Lets the window lay itself out, as successive frames would, so the list
+/// reports back where it has scrolled to.
+fn pump(t: &Tabs) {
+    for _ in 0..6 {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        let _ = i_slint_backend_testing::ElementHandle::find_by_element_type_name(
+            &t.window,
+            "PageRowView",
+        )
+        .count();
+    }
+}
+
+#[test]
+fn the_page_flagged_at_the_end_is_the_one_the_counter_shows() {
+    let t = shown_deck();
+    for spread in [Spread::None, Spread::Odd, Spread::Even] {
+        for continuous in [true, false] {
+            t.viewer(0).set_spread(spread);
+            t.viewer(0).set_continuous(continuous);
+            t.viewer(0).nav_end();
+            pump(&t);
+            let context = format!("{spread:?}, continuous {continuous}");
+            assert_eq!(t.window.get_current_page(), 40, "{context}");
+            press(&t, &[], "d");
+            assert_eq!(flagged(&t), [39], "{context}");
+            press(&t, &[], "d");
+            press(&t, &[], "m");
+            assert_eq!(t.return_page(), Some(39), "{context}");
+        }
+    }
+}
+
+#[test]
+fn b_steps_through_flags_the_end_keeps_from_the_top() {
+    let t = shown_deck();
+    for page in ["5", "39", "40"] {
+        t.viewer(0).go_to_page(page);
+        pump(&t);
+        assert_eq!(t.window.get_current_page().to_string(), page);
+        press(&t, &[], "d");
+    }
+    assert_eq!(flagged(&t), [4, 38, 39]);
+
+    t.viewer(0).nav_end();
+    pump(&t);
+    for page in [5, 39, 40, 5] {
+        press(&t, &[], "b");
+        pump(&t);
+        assert_eq!(t.window.get_current_page(), page);
+    }
+    assert_eq!(t.return_page(), Some(39));
+    for page in [40, 39, 5] {
+        press(&t, &[Key::Shift], "B");
+        pump(&t);
+        assert_eq!(t.window.get_current_page(), page);
+    }
+}
+
+#[test]
+fn flags_past_the_end_of_a_document_grown_shorter_wait_for_it_to_grow_back() {
+    let t = tabs();
+    t.open("a.pdf", 60);
+    for page in ["3", "50"] {
+        t.viewer(0).go_to_page(page);
+        t.window.invoke_toggle_bookmark();
+    }
+    t.window.invoke_close_tab(0);
+
+    t.open("a.pdf", 10);
+    assert_eq!(flagged(&t), [2]);
+    // Stepping wraps around to the flag there is, rather than sticking at
+    // the last page on the way to the one there is not.
+    t.viewer(0).go_to_page("5");
+    t.window.invoke_bookmark_step(1);
+    assert_eq!(t.window.get_current_page(), 3);
+    assert_eq!(t.return_page(), Some(4));
+    // Flagging another page does not bring it back either.
+    t.viewer(0).go_to_page("7");
+    t.window.invoke_toggle_bookmark();
+    assert_eq!(flagged(&t), [2, 6]);
+    t.window.invoke_close_tab(0);
+
+    t.open("a.pdf", 60);
+    assert_eq!(flagged(&t), [2, 6, 49]);
+}
+
 #[test]
 fn stepping_with_no_flags_stays_put() {
     let t = tabs();

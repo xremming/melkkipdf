@@ -4,6 +4,8 @@
 //! it, so what one file leaves unused is not dead code.
 #![allow(dead_code)]
 
+pub mod pointer;
+
 use std::path::{Path, PathBuf};
 
 use mupdf::Size;
@@ -97,6 +99,32 @@ pub fn broken_link(rect: [f32; 4]) -> String {
 /// page's annotation dictionaries as PDF syntax, from [`link_to_page`] and
 /// its kin.
 pub fn write_linked_pdf(path: &Path, pages: &[&[&str]], links: &[Vec<String>]) {
+    let streams: Vec<String> = pages
+        .iter()
+        .map(|lines| {
+            let mut stream = String::from("BT /F1 12 Tf 14 TL 72 708 Td");
+            for (line, text) in lines.iter().enumerate() {
+                if line > 0 {
+                    stream.push_str(" 0 -20 Td");
+                }
+                stream.push_str(&format!(" ({text}) Tj"));
+            }
+            stream.push_str(" ET");
+            stream
+        })
+        .collect();
+    let streams: Vec<&str> = streams.iter().map(String::as_str).collect();
+    write_drawn_pdf(path, &streams, links, HELVETICA);
+}
+
+/// The font the pages of [`write_drawn_pdf`] have as `/F1`, unless a test
+/// needs another.
+pub const HELVETICA: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+
+/// Writes a PDF of US Letter pages drawn by the given content streams, with
+/// `annotations[page]` as that page's annotation dictionaries, and `f1` as
+/// the font dictionary of `/F1`.
+pub fn write_drawn_pdf(path: &Path, pages: &[&str], annotations: &[Vec<String>], f1: &str) {
     let mut objects: Vec<String> = Vec::new();
     let font = 3;
     let first_page = 4;
@@ -104,10 +132,10 @@ pub fn write_linked_pdf(path: &Path, pages: &[&[&str]], links: &[Vec<String>]) {
         (0..pages.len()).map(|index| format!("{} 0 R", first_page + index * 2)).collect();
     objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
     objects.push(format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len()));
-    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
-    for (index, lines) in pages.iter().enumerate() {
+    objects.push(f1.into());
+    for (index, stream) in pages.iter().enumerate() {
         let contents = first_page + index * 2 + 1;
-        let annots = match links.get(index) {
+        let annots = match annotations.get(index) {
             Some(page_links) if !page_links.is_empty() => {
                 format!(" /Annots [{}]", page_links.join(" "))
             }
@@ -117,17 +145,21 @@ pub fn write_linked_pdf(path: &Path, pages: &[&[&str]], links: &[Vec<String>]) {
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
              /Resources << /Font << /F1 {font} 0 R >> >> /Contents {contents} 0 R{annots} >>"
         ));
-        let mut stream = String::from("BT /F1 12 Tf 14 TL 72 708 Td");
-        for (line, text) in lines.iter().enumerate() {
-            if line > 0 {
-                stream.push_str(" 0 -20 Td");
-            }
-            stream.push_str(&format!(" ({text}) Tj"));
-        }
-        stream.push_str(" ET");
-        objects.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        objects.push(stream_object(stream));
     }
 
+    write_raw_pdf(path, &objects);
+}
+
+/// A stream holding `content`, as an object for [`write_raw_pdf`].
+pub fn stream_object(content: &str) -> String {
+    format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+}
+
+/// Writes a PDF of `objects`, given as PDF syntax and numbered from 1, the
+/// first of them its catalog. It is written as it is, however wrong, so a
+/// test can give it whatever a careless generator might.
+pub fn write_raw_pdf(path: &Path, objects: &[String]) {
     let mut pdf = String::from("%PDF-1.4\n");
     let mut offsets = Vec::new();
     for (index, object) in objects.iter().enumerate() {

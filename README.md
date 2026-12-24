@@ -5,7 +5,7 @@ A fast, minimal PDF viewer for Linux and macOS, inspired by
 
 ## Install
 
-On Linux:
+On Linux, on x86_64:
 
 ```sh
 flatpak install https://xremming.github.io/melkkipdf/melkkipdf.flatpakref
@@ -86,7 +86,11 @@ and about 500 MB. `mise run test:model` runs the tests that need it.
 
 - Tabs for keeping several documents open, with documents opened while the
   viewer runs added as tabs to its window
-- Reopens your tabs and each document's view where you left off
+- Reads a document again, keeping your place in it and your search, when you
+  open it again after its file has changed, as when exporting it from another
+  program
+- Reopens your tabs and each document's view where you left off, reading each
+  document once you look at its tab, so a start with many tabs stays quick
 - Continuous and single-page reading modes
 - Single, odd, and even page spreads
 - Zoom, fit-width, and fit-page, and zooming with a pinch on a Mac's trackpad
@@ -115,7 +119,10 @@ and about 500 MB. `mise run test:model` runs the tests that need it.
 ## Keyboard shortcuts
 
 Laid out as in Vim and zathura, so the viewer reads well from the keyboard
-alone. Ctrl is ⌘ on macOS.
+alone. Ctrl is ⌘ on macOS, except in Ctrl+Tab and Ctrl+Shift+Tab, which are
+the same there, as ⌘+Tab switches between applications. On a layout without
+Latin letters, such as a Cyrillic or Greek one, each letter is the key it is on
+a US keyboard.
 
 | Keys                                   | Action                                        |
 | -------------------------------------- | --------------------------------------------- |
@@ -164,6 +171,12 @@ file, `documents.json`:
 - Linux: `~/.local/state/melkkipdf/`, or `$XDG_STATE_HOME/melkkipdf/`.
 - Flatpak: `~/.var/app/io.github.xremming.MelkkiPDF/.local/state/melkkipdf/`.
 - macOS: `~/Library/Application Support/io.github.xremming.MelkkiPDF/`.
+
+A file beside it, `documents.json.reading`, says which documents are being
+read, and any further viewer running at once has one of its own. If a document
+takes the viewer down, its tab comes back at the next start but is not read
+until you select it, so a broken document cannot keep the viewer from starting.
+Ctrl+Tab passes such a tab over.
 
 ## License
 

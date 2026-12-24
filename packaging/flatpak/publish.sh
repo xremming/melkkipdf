@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds the flatpak into an OSTree repo and lays out the static site that is
-# published to GitHub Pages. Used by CI and runnable locally to preview the
-# exact tree that gets deployed.
+# Lays out the static site that is published to GitHub Pages around the OSTree
+# repo build.sh leaves, signing it on the way. Used by CI and runnable locally
+# to preview the exact tree that gets deployed.
 #
 # Set GPG_KEY_ID (and optionally GPG_HOMEDIR) to sign the repo. Unsigned repos
 # work over HTTPS but clients cannot verify the publisher.
@@ -17,11 +17,9 @@ cd "$root"
 repo=${REPO_DIR:-packaging/flatpak/repo}
 site=${SITE_DIR:-packaging/flatpak/site}
 
-# Distributions increasingly ship flatpak-builder only as a flatpak.
-if command -v flatpak-builder >/dev/null; then
-    builder=(flatpak-builder)
-else
-    builder=(flatpak run org.flatpak.Builder)
+if [[ ! -d $repo ]]; then
+    echo "There is no $repo; build it with build.sh first." >&2
+    exit 1
 fi
 
 gpg_args=()
@@ -34,11 +32,13 @@ if [[ -n ${GPG_KEY_ID:-} ]]; then
     fi
 fi
 
-echo "Building $APP_ID."
-"${builder[@]}" --force-clean --disable-rofiles-fuse \
-    --repo="$repo" --default-branch="$BRANCH" \
-    "${gpg_args[@]}" \
-    packaging/flatpak/build-dir "packaging/flatpak/$APP_ID.yml"
+# Before the static deltas are made, as each carries the signature its commit
+# has at the time. The rest that needs signing, the appstream branches and the
+# summary, build-update-repo makes and signs itself.
+if [[ -n ${GPG_KEY_ID:-} ]]; then
+    echo "Signing $repo."
+    flatpak build-sign "${gpg_args[@]}" "$repo"
+fi
 
 echo "Updating the repo summary."
 flatpak build-update-repo --generate-static-deltas --prune \

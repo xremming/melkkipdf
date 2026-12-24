@@ -14,15 +14,16 @@ both use.
 | `common/third-party-licenses.txt`        | The licences of everything built into the viewer but its own (generated) |
 | `common/generate-licenses.sh`            | Regenerates the above from `Cargo.lock` and `common/licenses/` |
 | `flatpak/io.github.xremming.MelkkiPDF.yml` | Flatpak manifest                          |
-| `flatpak/io.github.xremming.MelkkiPDF.desktop` | Desktop entry, incl. the `application/pdf` association |
+| `flatpak/io.github.xremming.MelkkiPDF.desktop` | Desktop entry, incl. the types of the documents it opens |
 | `flatpak/io.github.xremming.MelkkiPDF.metainfo.xml` | AppStream metadata for software centres |
 | `flatpak/cargo-sources.json`             | Every crate as a flatpak source (generated) |
 | `flatpak/generate-cargo-sources.sh`      | Regenerates the above from `Cargo.lock`     |
 | `flatpak/index.html`                     | Landing page; `@BASE_URL@` and `@APP_ID@` are filled in at publish time |
-| `flatpak/publish.sh`                     | Builds the repo and lays out the Pages site |
+| `flatpak/build.sh`                       | Builds the flatpak into an unsigned repo    |
+| `flatpak/publish.sh`                     | Signs the repo, given a key, and lays out the Pages site |
 | `flatpak/check.sh`                       | Checks the installed flatpak runs, ships the model, and its metadata validates |
-| `macos/build-app.sh`                     | Builds `target/MelkkiPDF.app`, ad hoc signed unless given a Developer ID |
-| `macos/dmg.sh`                           | Packs the app into `target/MelkkiPDF-<version>.dmg`, notarizing both when given a key |
+| `macos/build-app.sh`                     | Builds `target/MelkkiPDF.app`, ad hoc signed |
+| `macos/dmg.sh`                           | Packs the app into `target/MelkkiPDF-<version>.dmg`, signing and notarizing both when given a Developer ID and a key |
 | `macos/check.sh`                         | Checks the app and the image, and Gatekeeper's verdict once they are signed |
 
 Each script has a task in [`mise.toml`](../mise.toml), which is how CI and
@@ -35,6 +36,9 @@ wherever it is called from.
 flatpak install https://xremming.github.io/melkkipdf/melkkipdf.flatpakref
 ```
 
+The repository holds the flatpak for x86_64 only, which is what the release
+workflow's runner builds.
+
 On macOS, download `MelkkiPDF-<version>.dmg` from the
 [latest release](https://github.com/xremming/melkkipdf/releases/latest),
 open it, and drag MelkkiPDF onto Applications.
@@ -42,7 +46,7 @@ open it, and drag MelkkiPDF onto Applications.
 ## Building locally
 
 Needs `flatpak-builder` (or the `org.flatpak.Builder` flatpak, which
-`publish.sh` falls back to) and the runtime:
+`build.sh` falls back to) and the runtime:
 
 ```sh
 mise run flatpak:runtime
@@ -82,7 +86,9 @@ is what CI does on every push, and it runs only on the machine that built it.
 Needs `rsvg-convert` (`brew install librsvg`) and Xcode's command line tools.
 
 A release is built by `.github/workflows/macos.yml` instead, which sets what
-the scripts read to make one anyone can open:
+the scripts read to make one anyone can open. Its `build` job runs
+`build-app.sh` and its `dmg` job `dmg.sh`, and only the latter sees the
+secrets, so none of the code a build downloads and runs gets near them.
 
 - `MACOS_ARCHS="aarch64 x86_64"` builds the binary for both and joins them
   into a universal one, for Apple silicon and Intel Macs alike. Each needs
@@ -115,6 +121,9 @@ git add packaging/flatpak/cargo-sources.json
 The task only runs when the lock file is newer than the list, and
 `flatpak:build` runs it first, so the flatpak is never built from a stale
 list.
+
+A crate in [`vendor/`](../vendor/README.md) is part of the checkout, so it is
+not on the list.
 
 The licences shipped with the packages are generated from the lock file too,
 and need the same:
@@ -238,16 +247,19 @@ approval and asking before it pushes. By hand:
    Add repository secrets `FLATPAK_GPG_PRIVATE_KEY` (the armoured private key)
    and `FLATPAK_GPG_KEY_ID`. The workflow picks them up automatically and
    embeds the public key in the `.flatpakref`. Without them the repo is
-   published unsigned, which works but warns.
+   published unsigned, which works but warns. Only the `sign` job sees them,
+   and it runs `publish.sh` on the repo the `build` job made, so none of the
+   code a build downloads and runs gets near the key.
 
    Keep the key: re-publishing under a *different* key breaks updates for
    everyone who already installed.
 
-   To test signing locally, put `GPG_HOMEDIR` somewhere under `$HOME`. A
-   flatpak gets its own `/tmp`, so a keyring (or repo) under `/tmp` is
-   invisible to the `org.flatpak.Builder` sandbox and the export fails with
-   `mkdirat: No such file or directory`. CI is unaffected: it uses the
-   distribution's flatpak-builder, which is not sandboxed.
+   To test signing locally, set `GPG_KEY_ID`, and `GPG_HOMEDIR` for a keyring
+   of its own, when running `mise run flatpak:build`. A `REPO_DIR` has to be
+   somewhere under `$HOME`: a flatpak gets its own `/tmp`, so a repo under
+   `/tmp` is invisible to the `org.flatpak.Builder` sandbox and the export
+   fails with `mkdirat: No such file or directory`. CI is unaffected: it uses
+   the distribution's flatpak-builder, which is not sandboxed.
 
 3. Give the macOS workflow what it signs and notarizes with, from an Apple
    Developer Program membership:

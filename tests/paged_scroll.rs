@@ -185,3 +185,28 @@ fn arrow_keys_turn_a_page_each() {
     }
     assert_eq!(h.current_page(), 4);
 }
+
+#[test]
+fn panning_across_goes_on_at_the_edges_of_the_document() {
+    // A plan of one page, larger than the view both ways.
+    let h = Harness::uniform(1, 600.0, 800.0);
+    h.viewport(1000.0, 800.0);
+    h.viewer.set_continuous(false);
+    h.viewer.fit_width();
+    for _ in 0..4 {
+        h.viewer.zoom_in();
+    }
+    // A finger drifting up a little while it pans, at the top of the page,
+    // and then down a little at the bottom.
+    for (to_edge, drift) in [(100000.0, 5.0), (-100000.0, -5.0)] {
+        h.viewer.paged_scroll(100000.0, to_edge, false);
+        let mut before = h.window.get_paged_offset_x();
+        for step in 0..40 {
+            h.viewer.paged_scroll(-10.0, drift, false);
+            wait(16);
+            let after = h.window.get_paged_offset_x();
+            assert!((after - before + 10.0).abs() < 0.5, "step {step} moved {}", after - before);
+            before = after;
+        }
+    }
+}

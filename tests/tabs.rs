@@ -476,3 +476,50 @@ fn the_dragged_tab_follows_the_pointer_and_the_others_make_room() {
     let after = faces();
     assert_eq!(after, [before[1], before[0], before[2]], "the tabs were not in their new places");
 }
+
+#[test]
+fn closing_the_tab_being_dragged_puts_the_others_back_in_their_places() {
+    let t = tabs();
+    for title in ["a.pdf", "b.pdf", "c.pdf", "d.pdf"] {
+        t.open(title, 1);
+    }
+    show(&t, 1600.0);
+    // Where each tab is drawn from the left, whichever is on top.
+    let faces = || -> Vec<f32> {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+        let mut faces: Vec<f32> =
+            ElementHandle::find_by_element_id(&t.window, "DocumentTab::tab-title")
+                .map(|title| title.absolute_position().x)
+                .collect();
+        faces.sort_by(f32::total_cmp);
+        faces
+    };
+    let before = faces();
+
+    let window = t.window.window();
+    let (x, y) = tab_middle(&t, 1);
+    let at = |x: f32| slint::LogicalPosition::new(x, y);
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: at(x),
+        button: PointerEventButton::Left,
+    });
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(x + 20.0) });
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(x + 60.0) });
+    assert_ne!(faces(), before, "the tab was not being dragged");
+
+    // The tab is gone before the button is let go of, so it never hears that
+    // the drag is over.
+    press(&t, &[COMMAND], "w");
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: at(x + 60.0),
+        button: PointerEventButton::Left,
+    });
+    assert_eq!(t.titles(), ["a.pdf", "c.pdf", "d.pdf"]);
+    assert_eq!(faces(), before[..3], "a tab was drawn away from its place");
+
+    // The tabs are still dragged as before.
+    let (x, y) = tab_middle(&t, 0);
+    let (target, _) = tab_middle(&t, 1);
+    drag(&t, (x, y), &[(x + 20.0, y), (target + 20.0, y)]);
+    assert_eq!(t.titles(), ["c.pdf", "a.pdf", "d.pdf"]);
+}

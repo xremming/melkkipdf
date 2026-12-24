@@ -2925,8 +2925,8 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 GNU Affero General Public License v3.0, used by:
 
-  mupdf-sys 0.8.0, https://github.com/messense/mupdf-rs
   mupdf 0.8.0, https://github.com/messense/mupdf-rs
+  mupdf-sys 0.8.0, https://github.com/messense/mupdf-rs
 
 GNU AFFERO GENERAL PUBLIC LICENSE
 Version 3, 19 November 2007

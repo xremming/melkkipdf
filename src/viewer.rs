@@ -18,7 +18,9 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use slint::{ComponentHandle, Image, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak,
+};
 
 use crate::images::{ImageKey, ImageSpot};
 use crate::links::{self, PageLink};
@@ -28,7 +30,7 @@ use crate::render::{
 };
 use crate::screenshot::{CLICK_PX, Capture};
 use crate::search::{self, Area, Hit, PageText, Snippet};
-use crate::selection::{TextPos, Unit};
+use crate::selection::{End, TextPos, Unit};
 use crate::semantic::{self, Vectorizer, Vectors};
 use crate::{
     Highlight, ImageRow, MainWindow, PageEntry, PageLayout, PageRow, Screenshot, SearchResult,
@@ -66,8 +68,8 @@ pub struct ViewSettings {
     /// Only meaningful with [`FitMode::Free`]; a fit mode derives the zoom from
     /// the window size instead.
     pub zoom: f32,
-    /// The 0-based page at the top of the view. A page rather than a scroll
-    /// offset, since the offset depends on the window size, zoom and spread.
+    /// The 0-based page being read. A page rather than a scroll offset, since
+    /// the offset depends on the window size, zoom and spread.
     pub page: usize,
 }
 
@@ -119,10 +121,13 @@ struct Settling {
 /// the row at the top of the view, and how far into that row the view starts,
 /// as a fraction of the row's height. A scroll offset or a row index would not
 /// do, since both mean a different page once the zoom or the spread changes.
+/// The page being read is kept too, as at the end of the document it can be one
+/// further down.
 #[derive(Clone, Copy)]
 struct Place {
     page: usize,
     into_row: f32,
+    reading: usize,
 }
 
 /// The point a pinch zooms about, held so that it means the same place on the
@@ -134,6 +139,15 @@ struct Place {
 enum Anchor {
     Continuous { row: usize, into_row: f32, from_middle: f32 },
     Paged { x: f32, y: f32 },
+}
+
+/// Where the reader is in a document, down to the point of the page in the
+/// view's corner, for the viewer that takes over once the document has been
+/// read again (see [`Viewer::resume`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Whereabouts {
+    page: usize,
+    corner: Option<Anchor>,
 }
 
 const ZOOM_STEP: f32 = 1.25;
@@ -173,7 +187,8 @@ const OUTLIER_FACTOR: f32 = 1.25;
 /// with the latest query. Unlike waiting for typing to stop, a longer query
 /// already shows hits for its first letters.
 const SEARCH_INTERVAL: Duration = Duration::from_millis(100);
-/// The most hits a search lists and outlines. Every hit is still counted.
+/// The most hits a search lists and outlines, around where the reader is.
+/// Every hit is still counted.
 const MAX_HITS: usize = 2000;
 /// The most pages a search by meaning lists. Every page gets a score, but
 /// past the first few the scores say little, and the list is for reading
@@ -317,6 +332,48 @@ fn row_at(inner: &Inner, offset: f32) -> (usize, f32) {
     let rows = offset / row_height;
     let row = ((rows + ROW_SNAP).floor().max(0.0) as usize).min(last);
     (row, (rows - row as f32).clamp(0.0, 1.0))
+}
+
+/// Whether the continuous view is at the very end of the document, which
+/// keeps the rows below the top one from ever reaching the top.
+fn at_end(inner: &Inner) -> bool {
+    inner.scroll_px >= max_scroll_px(inner) - 1.0
+}
+
+/// The row being read now that the continuous view has moved: the one at the
+/// top, or at the end of the document `row` if it is further down.
+fn row_read(inner: &Inner, row: usize) -> usize {
+    let (top, _) = row_at(inner, inner.scroll_px);
+    if at_end(inner) { row.max(top) } else { top }
+}
+
+/// Scrolls the continuous view to `offset` as the reader does, without asking
+/// for a page. Coming to the end that way reads the last page, and once
+/// there the page being read stays until the view leaves it.
+fn scroll_to(inner: &mut Inner, offset: f32) {
+    let was_at_end = at_end(inner);
+    inner.scroll_px = offset;
+    if at_end(inner) && !was_at_end {
+        read_last_page(inner);
+    }
+    inner.current_row = row_read(inner, inner.current_row);
+}
+
+/// Makes the last page the one being read, at the end of the document.
+fn read_last_page(inner: &mut Inner) {
+    inner.current_row = inner.specs.len().saturating_sub(1);
+    inner.reading_page = inner.pages_pt.len().saturating_sub(1);
+}
+
+/// The page being read on stepping to `row` in the direction `dir`: its
+/// first, or going forward onto the last row the document's last page, so
+/// that going on to the end reads as the end in a spread too.
+fn page_stepped_to(inner: &Inner, row: usize, dir: i32) -> usize {
+    if dir > 0 && row + 1 == inner.specs.len() {
+        inner.pages_pt.len() - 1
+    } else {
+        inner.specs[row].left
+    }
 }
 
 /// The rows on screen: in continuous mode those the viewport spans from the
@@ -511,8 +568,16 @@ fn reference_dims(specs: &[RowSpec], pages_pt: &[(f32, f32)]) -> (f32, f32) {
     let dims: Vec<(f32, f32)> = specs.iter().map(|spec| row_dims(pages_pt, spec)).collect();
     let limit_w = limit(dims.iter().map(|&(width, _)| width).collect());
     let limit_h = limit(dims.iter().map(|&(_, height)| height).collect());
-    dims.into_iter()
+    let usual: Vec<(f32, f32)> = dims
+        .iter()
+        .copied()
         .filter(|&(width, height)| width <= limit_w && height <= limit_h)
+        .collect();
+    // Of two rows, one portrait and one landscape, neither is usual next to
+    // the other, so both count.
+    let counted = if usual.is_empty() { dims } else { usual };
+    counted
+        .into_iter()
         .fold((0.0, 0.0), |(max_w, max_h), (width, height)| (max_w.max(width), max_h.max(height)))
 }
 
@@ -583,6 +648,15 @@ fn show_area(shot: &Screenshot<'_>, page: usize, area: Area) {
     shot.set_height(area.height);
 }
 
+/// Flashes the window's screenshot outline where it is. It is lit first, for
+/// the window to draw it once before it fades: an outline that comes into
+/// being already fading has nothing to fade from and never shows.
+fn flash(shot: &Screenshot<'_>) {
+    shot.set_dragging(false);
+    shot.set_flashing(true);
+    shot.set_lit(true);
+}
+
 /// Which areas a page's slot is overlaid with.
 #[derive(Clone, Copy)]
 enum Overlay {
@@ -596,7 +670,7 @@ enum Overlay {
 struct SelectionState {
     /// The anchor and the focus: where the press was and where the drag has
     /// reached, in either order.
-    range: Option<(TextPos, TextPos)>,
+    range: Option<(End, End)>,
     /// What the selection grows by, from how many times the reader clicked.
     unit: Unit,
     /// While a drag goes on, the page it began on and the last point it
@@ -651,6 +725,9 @@ impl Heading {
 struct ImageState {
     /// Each page's images, for the pages catalogued so far.
     catalogue: Vec<Vec<ImageSpot>>,
+    /// How many pages at the end the cataloguer never got to, which are in
+    /// `catalogue` as having no images.
+    unread: usize,
     /// The previews rendered, by page and ordinal, which outlive the list
     /// being built again.
     previews: HashMap<(usize, usize), Image>,
@@ -662,8 +739,6 @@ struct ImageState {
     small: usize,
 }
 
-/// The page being read when `spec` is the row at the top: the page last asked
-/// for if the row holds it, otherwise the row's first page.
 /// The outline entries the 0-based pages `shown` belong to, from the page
 /// each entry goes to in the order they are listed. Every entry that goes
 /// to one of the pages is theirs, in list order. Where none does, the pages
@@ -687,6 +762,18 @@ pub(crate) fn headings_for(pages: &[i32], shown: &[i32]) -> Vec<usize> {
         .collect()
 }
 
+/// What the sidebar says when `unread` of the document's `pages` could not be
+/// read for its `kind` of content, such as its text.
+fn unreadable(kind: &str, unread: usize, pages: usize) -> String {
+    if unread < pages {
+        format!("The {kind} of {unread} of {pages} pages could not be read.")
+    } else {
+        format!("The {kind} of this document could not be read.")
+    }
+}
+
+/// The page being read when `spec` is the row being read: the page last asked
+/// for if the row holds it, otherwise the row's first page.
 fn reading_page_in(inner: &Inner, spec: &RowSpec) -> usize {
     if spec.right == Some(inner.reading_page) { inner.reading_page } else { spec.left }
 }
@@ -728,6 +815,9 @@ impl SearchMode {
 struct SearchState {
     /// Each page's text, from the first page on, as far as it is indexed.
     index: Vec<PageText>,
+    /// How many pages at the end the indexer never got to, which are in
+    /// `index` as having no text.
+    unread: usize,
     mode: SearchMode,
     /// Each page's vector, from the first page on, as far as the vectorizer
     /// has made them. Made only once the reader searches by meaning, and
@@ -743,11 +833,20 @@ struct SearchState {
     hits: Vec<Hit>,
     /// How many hits there are in all, including those past [`MAX_HITS`].
     total: usize,
+    /// How many of them come before the first in `hits`.
+    skipped: usize,
     /// The index in `hits` of the hit the reader is on.
     current: Option<usize>,
+    /// The page being read when the query was begun, which every edit of it
+    /// searches from. `None` once the reader has moved on by themselves, and
+    /// the next edit searches from where they then are.
+    from: Option<usize>,
     /// Whether the query changed since the view last moved to one of its
     /// hits, so the next search that finds any moves to the first.
     jump: bool,
+    /// The hit the view has moved to since then, when a better one may still
+    /// turn up.
+    jumped_to: Option<Hit>,
 }
 
 /// Everything the viewer knows about its document and how it is shown. Kept
@@ -790,7 +889,9 @@ struct Inner {
     spread: Spread,
     /// Continuous scrolling, rather than one row at a time.
     continuous: bool,
-    /// The row at the top of the view, or the one shown in paged mode.
+    /// The row being read: the one shown in paged mode, and in continuous mode
+    /// the one at the top of the view, or at the end of the document one
+    /// further down that was asked for or scrolled to (see [`row_read`]).
     current_row: usize,
     /// Current continuous scroll offset from the top, in logical pixels.
     scroll_px: f32,
@@ -815,9 +916,10 @@ struct Inner {
     /// Rendered sidebar thumbnails, indexed by page (empty until rendered).
     thumb_images: Vec<Image>,
     /// The page the reader last asked for (the page field, the outline, a
-    /// thumbnail or a restored setting). A spread's row holds two pages, and
-    /// when it is the one at the top this says which of them is being read, so
-    /// going back to single pages lands on it rather than on its neighbour.
+    /// thumbnail or a restored setting) or stepped to, or the last one if they
+    /// scrolled to the end. A spread's row holds two pages, and when it is the
+    /// row being read this says which of them is, so going back to single
+    /// pages lands on it rather than on its neighbour.
     reading_page: usize,
     /// The offset the continuous list holds, as last set or reported.
     shown_px: f32,
@@ -978,6 +1080,11 @@ impl Viewer {
         inner.page_loc.get(page).map_or(0.0, |&(row, _)| row_render_scale(&inner, row))
     }
 
+    /// How many pages the document has.
+    pub fn page_count(&self) -> usize {
+        self.inner.borrow().pages_pt.len()
+    }
+
     /// The view choices to remember for this document.
     pub fn settings(&self) -> ViewSettings {
         let inner = self.inner.borrow();
@@ -990,11 +1097,31 @@ impl Viewer {
         }
     }
 
-    /// The 0-based page being read: the one a bookmark goes on, and the one
-    /// the view comes back to when the document is reopened.
+    /// The 0-based page being read: the one the page counter shows, the one a
+    /// bookmark goes on, and the one the view comes back to when the document
+    /// is reopened.
     pub fn reading_page(&self) -> usize {
         let inner = self.inner.borrow();
         inner.specs.get(inner.current_row).map_or(0, |spec| reading_page_in(&inner, spec))
+    }
+
+    /// Where the reader is now. Asked of the viewer shown, since how far
+    /// across it is scrolled is only known while it is.
+    pub(crate) fn whereabouts(&self) -> Whereabouts {
+        Whereabouts { page: self.reading_page(), corner: self.anchor_at(0.0, 0.0) }
+    }
+
+    /// Takes the reader back to where another viewer of the same document
+    /// had them, in the same view, or to the last page if the document has
+    /// grown too short to hold it.
+    pub(crate) fn resume(&self, from: Whereabouts) {
+        self.nav_to_page(from.page);
+        if let Some(corner) = from.corner
+            && from.page < self.page_count()
+        {
+            self.restore_anchor(corner, 0.0, 0.0);
+            self.request_visible();
+        }
     }
 
     /// Puts a restored page at the top of the view. Paged mode shows it right
@@ -1030,6 +1157,9 @@ impl Viewer {
             window.set_search_mode(self.search.borrow().mode.index());
         }
         self.publish_search();
+        if let Some(window) = self.window() {
+            window.invoke_show_current_result();
+        }
         self.publish_images();
         let scroll_px = self.inner.borrow().scroll_px;
         self.show_offset(scroll_px);
@@ -1043,17 +1173,28 @@ impl Viewer {
     ///
     /// A tab in the background keeps only the pages it has on screen, which
     /// are what shows first when it comes back, and its worker drops its
-    /// cache. Otherwise every open tab would hold a full budget of pixels
-    /// that nobody is looking at.
+    /// cache and whatever else it was asked for. Otherwise every open tab
+    /// would hold a full budget of pixels that nobody is looking at.
     pub fn deactivate(&self) {
         self.active.set(false);
+        // The button is let go of over the other tab, so this one never hears
+        // of it.
         self.capture_cancel();
-        // Coming back replays the viewport, which renders whatever is due.
+        self.select_cancel();
+        // The view is asked for below at the size it has now, settled or not.
         self.resize_timer.stop();
         self.inner.borrow_mut().pinch_from = None;
-        let dropped: Vec<usize> = {
+        let (dropped, due) = {
             let mut inner = self.inner.borrow_mut();
             let view = rows_in_view(&inner);
+            // Coming back asks for nothing in paged mode, so what the view
+            // still lacks is asked for now. A tab never sized yet renders
+            // once it is.
+            let due: Vec<usize> = if inner.view.is_some() && !inner.specs.is_empty() {
+                view.clone().filter(|&row| !row_rendered(&inner, row)).collect()
+            } else {
+                Vec::new()
+            };
             let dropped: Vec<usize> = inner
                 .retained
                 .keys()
@@ -1063,12 +1204,13 @@ impl Viewer {
             for page in &dropped {
                 inner.retained.remove(page);
             }
-            dropped
+            (dropped, due)
         };
         for page in dropped {
             self.clear_page_image(page);
         }
         let _ = self.sender.send(WorkerMessage::ClearCache);
+        self.dispatch(&due, &[]);
     }
 
     /// The window, while this viewer is the one it shows.
@@ -1090,7 +1232,9 @@ impl Viewer {
 
     /// Installs a freshly rendered page image into its row, evicting the
     /// images furthest from the view if that takes the viewer over its budget.
-    /// `scale` is the scale the page was asked for at.
+    /// `scale` is the scale the page was asked for at. A tab in the background
+    /// keeps only the pages it has on screen (see [`Viewer::deactivate`]), so
+    /// a render already done when it was left is dropped if it is of another.
     ///
     /// Borrows of `inner` are kept to short scopes: the model updates and the
     /// self-calls below (which borrow `inner` themselves) must not run while a
@@ -1102,6 +1246,9 @@ impl Viewer {
             let Some(&(row_index, is_right)) = inner.page_loc.get(index) else {
                 return;
             };
+            if !self.active.get() && !rows_in_view(&inner).contains(&row_index) {
+                return;
+            }
             let (width_pt, height_pt) = inner.pages_pt[index];
             let is_current_paged = !inner.continuous && row_index == inner.current_row;
 
@@ -1147,6 +1294,7 @@ impl Viewer {
     pub fn set_viewport(&self, width: f32, height: f32) {
         let scale_factor =
             self.window.upgrade().map(|window| window.window().scale_factor()).unwrap_or(1.0);
+        let short = self.short_of_end();
 
         let (first, unchanged, fit_active, density_changed) = {
             let mut inner = self.inner.borrow_mut();
@@ -1162,15 +1310,22 @@ impl Viewer {
             if fit_active {
                 self.fit_to_view();
             }
-            if fit_active || density_changed {
-                if first {
-                    self.rerender_view();
-                } else {
-                    self.rerender_when_settled();
+            if first {
+                self.rerender_view();
+            } else if fit_active || density_changed {
+                self.rerender_when_settled();
+            }
+            // Viewport size affects paged centering and scroll limits, and
+            // whether the view is at the end of the document.
+            self.push_paged_offsets();
+            {
+                let mut inner = self.inner.borrow_mut();
+                if inner.continuous && !inner.position_pending {
+                    inner.current_row = row_read(&inner, inner.current_row);
                 }
             }
-            // Viewport size affects paged centering and scroll limits.
-            self.push_paged_offsets();
+            self.update_current_page();
+            self.read_on_to_end(short);
         }
 
         let position_pending = std::mem::take(&mut self.inner.borrow_mut().position_pending);
@@ -1228,13 +1383,17 @@ impl Viewer {
     }
 
     pub fn fit_width(&self) {
+        let short = self.short_of_end();
         self.inner.borrow_mut().fit = FitMode::Width;
         self.apply_fit();
+        self.read_on_to_end(short);
     }
 
     pub fn fit_page(&self) {
+        let short = self.short_of_end();
         self.inner.borrow_mut().fit = FitMode::Page;
         self.apply_fit();
+        self.read_on_to_end(short);
     }
 
     /// Selects continuous scroll or one-row-per-screen. Either direction keeps
@@ -1315,8 +1474,7 @@ impl Viewer {
                 }
                 inner.settling = None;
             }
-            inner.scroll_px = offset.max(0.0);
-            inner.current_row = row_at(&inner, inner.scroll_px).0;
+            scroll_to(&mut inner, offset.max(0.0));
         }
         self.update_current_page();
         self.request_visible();
@@ -1326,6 +1484,7 @@ impl Viewer {
     /// offsets it reports from now on are theirs, not the list landing off an
     /// offset the viewer set.
     pub fn user_scrolled(&self) {
+        self.moved_on();
         self.inner.borrow_mut().settling = None;
     }
 
@@ -1409,6 +1568,7 @@ impl Viewer {
             inner.reading_page = page;
             inner.page_loc[page].0
         };
+        self.moved_on();
         self.scroll_to_row(row);
     }
 
@@ -1533,6 +1693,7 @@ impl Viewer {
     /// Arrow up/down (dir -1/+1). Continuous mode always scrolls; paged mode
     /// scrolls within a tall page and moves to the next page at the edge.
     pub fn nav_line(&self, dir: i32) {
+        self.moved_on();
         if self.inner.borrow().continuous {
             self.scroll_by(dir as f32 * SCROLL_STEP);
         } else {
@@ -1543,16 +1704,24 @@ impl Viewer {
 
     /// Page up/down (dir -1/+1): always to the start of the previous/next page.
     pub fn nav_page(&self, dir: i32) {
+        self.moved_on();
         self.page_jump(dir);
     }
 
     /// Home: start of the first page.
     pub fn nav_home(&self) {
+        self.inner.borrow_mut().reading_page = 0;
+        self.moved_on();
         self.scroll_to_row(0);
     }
 
     /// End: the very bottom of the document, so the last page is fully visible.
     pub fn nav_end(&self) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.reading_page = inner.pages_pt.len().saturating_sub(1);
+        }
+        self.moved_on();
         self.jump(usize::MAX, true);
     }
 
@@ -1562,6 +1731,7 @@ impl Viewer {
     /// [`FLIP_OVERSCROLL`] (see [`WHEEL_PAUSE`]). Shift makes a vertical wheel
     /// scroll horizontally.
     pub fn paged_scroll(&self, delta_x: f32, delta_y: f32, shift: bool) {
+        self.moved_on();
         // A downward/rightward wheel carries a negative delta; scrolling in that
         // direction increases the offset.
         let (horizontal, vertical) = if shift { (-delta_y, 0.0) } else { (-delta_x, -delta_y) };
@@ -1615,9 +1785,15 @@ impl Viewer {
             let last = inner.specs.len().saturating_sub(1) as i32;
             let target = (inner.current_row as i32 + dir).clamp(0, last) as usize;
             if target == inner.current_row {
-                return; // at the first/last page already
+                // At the first or last page already. The push starts over, and
+                // whatever the same scroll moved across still shows.
+                inner.overscroll = 0.0;
+                drop(inner);
+                self.push_paged_offsets();
+                return;
             }
             inner.current_row = target;
+            inner.reading_page = page_stepped_to(&inner, target, dir);
             inner.paged_scroll_x = 0.0;
             inner.overscroll = 0.0;
         }
@@ -1676,17 +1852,17 @@ impl Viewer {
     /// Moves to the previous/next page boundary from the current position.
     fn page_jump(&self, dir: i32) {
         let target = {
-            let inner = self.inner.borrow();
+            let mut inner = self.inner.borrow_mut();
             if inner.specs.is_empty() {
                 return;
             }
             let last = inner.specs.len() as i32 - 1;
-            let row = if inner.continuous {
+            // At the end of the document there may be rows left below the one
+            // being read, but going back has to move the view.
+            let row = if inner.continuous && dir < 0 {
                 let (row, into_row) = row_at(&inner, inner.scroll_px);
                 let row = row as i32;
-                if dir > 0 {
-                    row + 1
-                } else if into_row > PARTWAY {
+                if into_row > PARTWAY {
                     // Scrolled partway into a page: snap to that page's start.
                     row
                 } else {
@@ -1695,9 +1871,34 @@ impl Viewer {
             } else {
                 inner.current_row as i32 + dir
             };
-            row.clamp(0, last)
+            let target = row.clamp(0, last) as usize;
+            inner.reading_page = page_stepped_to(&inner, target, dir);
+            target
         };
-        self.scroll_to_row(target as usize);
+        self.scroll_to_row(target);
+    }
+
+    /// Whether the continuous view has yet to come to the end of the document,
+    /// for [`Viewer::read_on_to_end`] once its zoom or size has changed.
+    fn short_of_end(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.continuous && inner.view.is_some() && !inner.position_pending && !at_end(&inner)
+    }
+
+    /// Reads the last page if a new zoom or size has brought a view that was
+    /// `short` of the end of the document there, as scrolling there does.
+    /// There is nowhere left to scroll, so the reader could not get to it. In
+    /// a document now all in view the page stays the one it was, as there is
+    /// no end to come to.
+    fn read_on_to_end(&self, short: bool) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !short || !at_end(&inner) || max_scroll_px(&inner) <= 1.0 {
+                return;
+            }
+            read_last_page(&mut inner);
+        }
+        self.update_current_page();
     }
 
     /// Adjusts the continuous scroll offset by a delta, clamped to the document.
@@ -1705,15 +1906,21 @@ impl Viewer {
         let target = {
             let mut inner = self.inner.borrow_mut();
             let target = (inner.scroll_px + delta_px).clamp(0.0, max_scroll_px(&inner));
-            inner.scroll_px = target;
+            scroll_to(&mut inner, target);
+            // A page asked for near the end is read with the view at the end
+            // already, so going on down from it does not move the view.
+            if delta_px > 0.0 && at_end(&inner) && max_scroll_px(&inner) > 1.0 {
+                read_last_page(&mut inner);
+            }
             target
         };
         self.show_offset(target);
         self.update_current_page();
     }
 
-    /// Moves so the given row is at the top: scrolls the ListView in continuous
-    /// mode, or swaps the shown row in paged mode.
+    /// Moves so the given row is at the top, or as near it as the end of the
+    /// document lets it: scrolls the ListView in continuous mode, or swaps the
+    /// shown row in paged mode.
     fn scroll_to_row(&self, row: usize) {
         self.jump(row, false);
     }
@@ -1730,14 +1937,18 @@ impl Viewer {
             }
             let row = row.min(inner.specs.len() - 1);
             inner.current_row = row;
+            let max = max_scroll_px(&inner);
             let target_px =
-                if to_bottom { max_scroll_px(&inner) } else { row as f32 * row_height_px(&inner) };
+                if to_bottom { max } else { (row as f32 * row_height_px(&inner)).min(max) };
             inner.scroll_px = target_px;
             (inner.continuous, target_px)
         };
         if continuous {
             self.show_offset(target_px);
-            self.request_current_row();
+            // Not only the row asked for: at the end of the document the view
+            // may not move, and then the list reports nothing to ask for the
+            // rest of the rows on screen after.
+            self.request_visible();
         } else {
             self.show_paged_row();
         }
@@ -1759,6 +1970,7 @@ impl Viewer {
     }
 
     fn set_zoom(&self, zoom: f32) {
+        let short = self.short_of_end();
         let place = self.place();
         {
             let mut inner = self.inner.borrow_mut();
@@ -1767,6 +1979,7 @@ impl Viewer {
         }
         self.apply_density();
         self.restore_place(place);
+        self.read_on_to_end(short);
         self.rerender_view();
     }
 
@@ -1776,6 +1989,7 @@ impl Viewer {
         let Some(anchor) = self.anchor_at(x, y) else {
             return;
         };
+        let short = self.short_of_end();
         {
             let mut inner = self.inner.borrow_mut();
             inner.fit = FitMode::Free;
@@ -1783,6 +1997,7 @@ impl Viewer {
         }
         self.apply_density();
         self.restore_anchor(anchor, x, y);
+        self.read_on_to_end(short);
     }
 
     /// The place on the page under the point `x`, `y` of the page area.
@@ -1824,7 +2039,7 @@ impl Viewer {
                     let target = ((row as f32 + into_row) * row_height_px(&inner) - y)
                         .clamp(0.0, max_scroll_px(&inner));
                     inner.scroll_px = target;
-                    inner.current_row = row_at(&inner, target).0;
+                    inner.current_row = row_read(&inner, inner.current_row);
                     let content_w = list_content_width(&inner);
                     let view_w = inner.view.map_or(0.0, |(w, _)| w);
                     let offset_x = (x - content_w / 2.0 - from_middle * inner.zoom)
@@ -1910,7 +2125,8 @@ impl Viewer {
         } else {
             (inner.current_row.min(last), 0.0)
         };
-        Some(Place { page: reading_page_in(&inner, &inner.specs[row]), into_row })
+        let reading = reading_page_in(&inner, &inner.specs[inner.current_row.min(last)]);
+        Some(Place { page: reading_page_in(&inner, &inner.specs[row]), into_row, reading })
     }
 
     /// Puts the reader back at `place` after a relayout: in continuous mode by
@@ -1925,11 +2141,12 @@ impl Viewer {
             let Some(&(row, _)) = inner.page_loc.get(place.page) else {
                 return;
             };
-            inner.current_row = row;
+            inner.current_row = inner.page_loc.get(place.reading).map_or(row, |&(row, _)| row);
             if inner.continuous && !inner.position_pending {
                 let target = ((row as f32 + place.into_row) * row_height_px(&inner))
                     .clamp(0.0, max_scroll_px(&inner));
                 inner.scroll_px = target;
+                inner.current_row = row_read(&inner, inner.current_row);
                 Some(target)
             } else {
                 None
@@ -1946,17 +2163,20 @@ impl Viewer {
         self.update_current_page();
     }
 
-    /// Re-applies the current zoom after a layout change: re-fit if a fit mode is
-    /// active, otherwise just push the density.
+    /// Re-applies the current zoom after a layout change, re-fitting if a fit
+    /// mode is active, and renders the view.
     fn reapply_scale(&self) {
         if self.inner.borrow().fit != FitMode::Free {
             self.apply_fit();
         } else {
             self.apply_density();
+            self.rerender_view();
         }
     }
 
-    /// Rebuilds rows for the current spread mode and installs a fresh model.
+    /// Rebuilds rows for the current spread mode and installs a fresh model,
+    /// with nothing rendered. Asking for pages is left to the caller, as the
+    /// reader's place in the new rows is still to be found.
     fn build_layout(&self) {
         {
             let mut inner = self.inner.borrow_mut();
@@ -1977,7 +2197,6 @@ impl Viewer {
             window.set_row_height_pt(self.inner.borrow().ref_h_pt);
         }
         self.refresh_current_row();
-        self.request_current_row_if_paged();
         self.update_current_page();
         self.push_paged_offsets();
         self.build_thumb_model();
@@ -2009,6 +2228,21 @@ impl Viewer {
             highlights: ModelRc::default(),
             selection: ModelRc::default(),
         }
+    }
+
+    /// What is searched for, and how.
+    pub(crate) fn search(&self) -> (SharedString, SearchMode) {
+        let search = self.search.borrow();
+        (search.query.as_str().into(), search.mode)
+    }
+
+    /// Takes over the search of another viewer of the same document, for the
+    /// text to be searched as the indexer sends it. The view stays where it is,
+    /// as the reader has already been to what they looked for.
+    pub(crate) fn resume_search(&self, query: &str, mode: SearchMode) {
+        let mut search = self.search.borrow_mut();
+        search.query = query.to_string();
+        search.mode = mode;
     }
 
     /// Takes in `pages`, the text of the pages from `first_page` on that the
@@ -2045,6 +2279,29 @@ impl Viewer {
             self.build_image_rows();
         }
         self.publish_images();
+    }
+
+    /// The document's indexer has ended. The pages it never got to, because
+    /// the file has gone or is shorter now, count as having no text, so the
+    /// search does not wait for them.
+    pub(crate) fn on_indexer_ended(&self) {
+        let read = self.search.borrow().index.len();
+        let unread = self.page_count().saturating_sub(read);
+        if unread > 0 {
+            self.search.borrow_mut().unread = unread;
+            self.on_text_indexed(read, (0..unread).map(|_| PageText::default()).collect());
+        }
+    }
+
+    /// The document's cataloguer has ended. The pages it never got to count
+    /// as having no images, as [`Viewer::on_indexer_ended`] has it for text.
+    pub(crate) fn on_cataloguer_ended(&self) {
+        let read = self.images.borrow().catalogue.len();
+        let unread = self.page_count().saturating_sub(read);
+        if unread > 0 {
+            self.images.borrow_mut().unread = unread;
+            self.on_catalogued(read, vec![Vec::new(); unread]);
+        }
     }
 
     /// Whether every page's images have been catalogued.
@@ -2161,6 +2418,8 @@ impl Viewer {
             format!("Finding images, {read} of {total} pages.")
         } else if self.image_rows.row_count() == 0 && images.small > 0 {
             format!("No images, apart from {} small ones.", images.small)
+        } else if self.image_rows.row_count() == 0 && images.unread > 0 {
+            unreadable("images", images.unread, total)
         } else if self.image_rows.row_count() == 0 {
             "No images.".to_string()
         } else {
@@ -2240,8 +2499,7 @@ impl Viewer {
         {
             let shot = window.global::<Screenshot>();
             show_area(&shot, page, bounds);
-            shot.set_dragging(false);
-            shot.set_flashing(true);
+            flash(&shot);
         }
     }
 
@@ -2259,8 +2517,8 @@ impl Viewer {
                 return;
             }
             search.mode = mode;
-            search.jump = true;
         }
+        self.seek_hit();
         if let Some(window) = self.window() {
             window.set_search_mode(mode.index());
         }
@@ -2345,32 +2603,66 @@ impl Viewer {
         {
             let mut search = self.search.borrow_mut();
             search.query = query.to_string();
-            search.jump = true;
         }
+        self.seek_hit();
         self.request_search();
+    }
+
+    /// Has the next search that finds any hit take the view to the first from
+    /// the page the query was begun on, which is the page now being read
+    /// unless the search has moved the view since.
+    fn seek_hit(&self) {
+        let reading = self.reading_page();
+        let mut search = self.search.borrow_mut();
+        search.from =
+            if search.query.trim().is_empty() { None } else { search.from.or(Some(reading)) };
+        search.jump = true;
+        search.jumped_to = None;
+    }
+
+    /// The reader went somewhere by themselves, so a search no longer takes
+    /// the view to a hit it has yet to find, and the next edit of the query
+    /// searches from where they are.
+    fn moved_on(&self) {
+        let mut search = self.search.borrow_mut();
+        search.from = None;
+        search.jump = false;
     }
 
     /// Moves to the next (`dir` +1) or previous (-1) hit, round from the last
     /// to the first. Without a current hit, starts from the page being read.
+    /// While pages are still being indexed the next hit may be on one of
+    /// them, so stepping past the last hit waits for it instead.
     pub fn search_step(&self, dir: i32) {
         let reading = self.settings().page;
+        let indexed = self.text_indexed();
         let next = {
             let mut search = self.search.borrow_mut();
             let count = search.hits.len();
             if count == 0 {
                 return;
             }
+            let more_to_come = search.mode == SearchMode::Exact && !indexed;
             let next = match search.current {
+                Some(current) if dir > 0 && more_to_come && current + 1 == count => current,
                 Some(current) => (current as i64 + dir as i64).rem_euclid(count as i64) as usize,
                 None if dir < 0 => {
                     search.hits.iter().rposition(|hit| hit.page <= reading).unwrap_or(count - 1)
                 }
-                None => search.hits.iter().position(|hit| hit.page >= reading).unwrap_or(0),
+                None => match search.hits.iter().position(|hit| hit.page >= reading) {
+                    Some(next) => next,
+                    None if more_to_come => {
+                        search.from = search.from.or(Some(reading));
+                        search.jump = true;
+                        return;
+                    }
+                    None => 0,
+                },
             };
             search.current = Some(next);
-            search.jump = false;
             next
         };
+        self.moved_on();
         self.show_current_hit();
         self.go_to_hit(next);
     }
@@ -2383,8 +2675,8 @@ impl Viewer {
                 return;
             }
             search.current = Some(index);
-            search.jump = false;
         }
+        self.moved_on();
         self.show_current_hit();
         self.go_to_hit(index);
     }
@@ -2410,38 +2702,56 @@ impl Viewer {
     /// Searches the indexed text for the query and shows what it found. A hit
     /// the reader was on stays current if it is still found.
     fn run_search(&self) {
-        let reading = self.settings().page;
+        let reading = self.reading_page();
+        let pages = self.inner.borrow().pages_pt.len();
         let jump_to = {
             let mut search = self.search.borrow_mut();
+            let previous = search.current.and_then(|current| search.hits.get(current).copied());
+            let from = match previous {
+                Some(hit) if !search.jump => (hit.page, hit.start),
+                _ => (search.from.unwrap_or(reading), 0),
+            };
             let found = match search.mode {
-                SearchMode::Exact => search::search(&search.index, &search.query, MAX_HITS),
+                SearchMode::Exact => search::search(&search.index, &search.query, MAX_HITS, from),
                 SearchMode::Meaning => self.related_pages(&search),
             };
-            let previous = search.current.and_then(|current| search.hits.get(current).copied());
-            search.current = if search.jump {
-                // Pages by meaning come best first, and the best is the one
-                // to go to wherever the reader is.
-                match search.mode {
-                    SearchMode::Exact => found.hits.iter().position(|hit| hit.page >= reading),
-                    SearchMode::Meaning => None,
+            let (target, settled) = match search.mode {
+                // Going round to a hit before the page has to wait until every
+                // page after it is known to have none.
+                SearchMode::Exact => {
+                    let wraps = search.index.len() >= pages && !found.hits.is_empty();
+                    (found.first.or(wraps.then_some(0)), true)
                 }
-                .or((!found.hits.is_empty()).then_some(0))
-            } else {
-                previous.and_then(|previous| found.hits.iter().position(|hit| *hit == previous))
+                // Pages by meaning come best first, and the best is the one
+                // to go to wherever the reader is. A better one may be among
+                // those not vectorized yet.
+                SearchMode::Meaning => (
+                    (!found.hits.is_empty()).then_some(0),
+                    search.vectors.len() >= pages || search.model_error.is_some(),
+                ),
             };
-            let jump_to = if search.jump { search.current } else { None };
-            if jump_to.is_some() || search.query.trim().is_empty() {
-                search.jump = false;
+            let mut jump_to = None;
+            if search.jump {
+                search.current = target;
+                let hit = target.map(|target| found.hits[target]);
+                if hit.is_some() && hit != search.jumped_to {
+                    search.jumped_to = hit;
+                    jump_to = target;
+                }
+                search.jump = !search.query.trim().is_empty() && !(target.is_some() && settled);
+            } else {
+                search.current = previous
+                    .and_then(|previous| found.hits.iter().position(|hit| *hit == previous));
             }
             search.hits = found.hits;
             search.total = found.total;
+            search.skipped = found.skipped;
             jump_to
         };
 
         let rows: Vec<SearchResult> = {
             let search = self.search.borrow();
             let hits = &search.hits;
-            let mut headings = 0;
             hits.iter()
                 .enumerate()
                 .map(|(index, hit)| {
@@ -2461,7 +2771,6 @@ impl Viewer {
                     // together and only its first carries the count.
                     let first_on_page = index == 0 || hits[index - 1].page != hit.page;
                     let page_hits = if first_on_page {
-                        headings += 1;
                         hits[index..].iter().take_while(|h| h.page == hit.page).count()
                     } else {
                         0
@@ -2469,7 +2778,6 @@ impl Viewer {
                     SearchResult {
                         page: hit.page as i32,
                         page_hits: page_hits as i32,
-                        headings,
                         before: snippet.before.into(),
                         found: snippet.found.into(),
                         after: snippet.after.into(),
@@ -2481,6 +2789,9 @@ impl Viewer {
         self.show_current_hit();
         if let Some(index) = jump_to {
             self.go_to_hit(index);
+            if let Some(window) = self.window() {
+                window.invoke_show_current_result();
+            }
         }
     }
 
@@ -2504,7 +2815,7 @@ impl Viewer {
             })
             .collect();
         let total = hits.len();
-        search::Found { hits, total }
+        search::Found { hits, total, ..Default::default() }
     }
 
     /// Outlines every hit on its page, the current one stronger, and tells
@@ -2583,12 +2894,18 @@ impl Viewer {
         let indexing = indexed < pages;
         let so_far = if indexing { " so far" } else { "" };
         let status = if !indexing && search.index.iter().all(PageText::is_empty) {
-            "This document has no searchable text.".to_string()
+            if search.unread > 0 {
+                unreadable("text", search.unread, pages)
+            } else {
+                "This document has no searchable text.".to_string()
+            }
         } else if search.mode == SearchMode::Meaning {
             self.meaning_status(&search, pages)
         } else if search.query.trim().is_empty() {
             if indexing {
                 format!("Indexing for search, {indexed} of {pages} pages.")
+            } else if search.unread > 0 {
+                unreadable("text", search.unread, pages)
             } else {
                 String::new()
             }
@@ -2596,6 +2913,11 @@ impl Viewer {
             match search.total {
                 0 => format!("No matches{so_far}."),
                 1 => format!("1 match{so_far}."),
+                total if search.skipped > 0 => format!(
+                    "{total} matches{so_far}, showing {} from page {}.",
+                    search.hits.len(),
+                    search.hits[0].page + 1
+                ),
                 total if total > search.hits.len() => {
                     format!("{total} matches{so_far}, showing the first {}.", search.hits.len())
                 }
@@ -2702,20 +3024,25 @@ impl Viewer {
     /// there. A second or third press on the same place within
     /// [`MULTI_CLICK`] selects the word or the line.
     pub fn select_from(&self, page: usize, x: f32, y: f32) {
+        // A search still going on may not take the view from under the drag,
+        // nor back from where it scrolls to.
+        self.moved_on();
         if let Some(link) = self.link_at(page, x, y) {
             self.clear_selection();
             self.selection.borrow_mut().pending_link = Some((page, x, y, link));
             return;
         }
+        self.selection.borrow_mut().pending_link = None;
         self.start_selection(page, x, y);
     }
 
     /// Starts a selection at `x`, `y` points from the corner of `page`.
     fn start_selection(&self, page: usize, x: f32, y: f32) {
-        let Some(position) = self.resolve(page, x, y) else {
+        let Some(end) = self.resolve(page, x, y) else {
             self.clear_selection();
             return;
         };
+        let position = end.caret;
         let now = Instant::now();
         {
             let mut selection = self.selection.borrow_mut();
@@ -2727,7 +3054,7 @@ impl Viewer {
             selection.clicks = if again { selection.clicks + 1 } else { 1 };
             selection.unit = Unit::from_clicks(selection.clicks);
             selection.last_press = Some((now, position));
-            selection.range = Some((position, position));
+            selection.range = Some((end, end));
             selection.drag = Some((page, x, y));
         }
         self.show_selection();
@@ -2768,6 +3095,55 @@ impl Viewer {
         None
     }
 
+    /// The press was taken away rather than let go of, by another gesture or
+    /// another tab: a link it was on is not followed, and what a drag has
+    /// selected so far stays.
+    pub fn select_cancel(&self) {
+        {
+            let mut selection = self.selection.borrow_mut();
+            selection.pending_link = None;
+            selection.drag = None;
+        }
+        self.drag_scroll.stop();
+    }
+
+    /// The pointer is at `x`, `y` in logical pixels from the corner of the
+    /// page area while a drag goes on whose page has left the view, taking
+    /// with it the element that reported the drag from that page's corner.
+    pub fn drag_over(&self, x: f32, y: f32) {
+        let captured = self.capture.borrow().map(|capture| capture.page);
+        let selected = {
+            let selection = self.selection.borrow();
+            let pressed = selection.pending_link.as_ref().map(|&(page, ..)| page);
+            selection.drag.map(|(page, ..)| page).or(pressed)
+        };
+        let Some(page) = captured.or(selected) else {
+            return;
+        };
+        let point = {
+            let inner = self.inner.borrow();
+            let Some((origin_x, origin_y)) = page_origin_px(&inner, page) else {
+                return;
+            };
+            let (content_x, content_y) = if inner.continuous {
+                // Rows are centred across the list's content, which is wider
+                // than the view when they are, and scrolled by the reader.
+                let view_w = inner.view.map_or(0.0, |(width, _)| width);
+                let offset_x = self.window().map_or(0.0, |window| window.get_scroll_x());
+                (offset_x + (list_content_width(&inner) - view_w) / 2.0, -inner.scroll_px)
+            } else {
+                paged_origin(&inner)
+            };
+            let density = page_density(&inner, page);
+            ((x - content_x - origin_x) / density, (y - content_y - origin_y) / density)
+        };
+        if captured.is_some() {
+            self.capture_to(point.0, point.1);
+        } else {
+            self.select_to(page, point.0, point.1);
+        }
+    }
+
     /// The wheel turned by `delta_x`, `delta_y` during a drag, which holds the
     /// pointer, so the view scrolls here instead and the drag goes on from
     /// where the pointer now is over the moved pages. In paged mode only
@@ -2779,19 +3155,18 @@ impl Viewer {
     }
 
     /// Scrolls the view for the wheel turning by `delta_x`, `delta_y` while
-    /// a drag holds the pointer, and says how far down the pages moved.
-    fn scroll_under_drag(&self, delta_x: f32, delta_y: f32, shift: bool) -> f32 {
+    /// a drag holds the pointer, and says how far across and down it went.
+    fn scroll_under_drag(&self, delta_x: f32, delta_y: f32, shift: bool) -> (f32, f32) {
         let vertical = if shift { 0.0 } else { -delta_y };
         let horizontal = if shift { -delta_y } else { -delta_x };
-        let scrolled = self.scroll_view_by(vertical);
-        if !self.inner.borrow().continuous && horizontal != 0.0 {
-            {
-                let mut inner = self.inner.borrow_mut();
-                inner.paged_scroll_x += horizontal;
-            }
-            self.push_paged_offsets();
+        let down = self.scroll_view_by(vertical);
+        if self.inner.borrow().continuous || horizontal == 0.0 {
+            return (0.0, down);
         }
-        scrolled
+        let before = self.inner.borrow().paged_scroll_x;
+        self.inner.borrow_mut().paged_scroll_x += horizontal;
+        self.push_paged_offsets();
+        (self.inner.borrow().paged_scroll_x - before, down)
     }
 
     /// The reader pressed on `page` at `x`, `y` points from its corner to
@@ -2801,6 +3176,8 @@ impl Viewer {
         if self.inner.borrow().pages_pt.get(page).is_none() {
             return;
         }
+        // As for a selection, a search may not take the view from under it.
+        self.moved_on();
         *self.capture.borrow_mut() = Some(Capture::begin(page, x, y));
         self.show_capture();
     }
@@ -2827,8 +3204,8 @@ impl Viewer {
     /// screenshot holds the pointer, so the view scrolls here and the drag
     /// goes on from where the pointer now is over the moved page.
     pub fn capture_scroll(&self, delta_x: f32, delta_y: f32, shift: bool) {
-        let scrolled = self.scroll_under_drag(delta_x, delta_y, shift);
-        if scrolled == 0.0 {
+        let (across, down) = self.scroll_under_drag(delta_x, delta_y, shift);
+        if (across, down) == (0.0, 0.0) {
             return;
         }
         {
@@ -2836,7 +3213,9 @@ impl Viewer {
             let Some(capture) = capture.as_mut() else {
                 return;
             };
-            capture.reach.1 += scrolled / page_density(&self.inner.borrow(), capture.page);
+            let density = page_density(&self.inner.borrow(), capture.page);
+            capture.reach.0 += across / density;
+            capture.reach.1 += down / density;
         }
         self.show_capture();
     }
@@ -2856,8 +3235,7 @@ impl Viewer {
         if let Some(window) = self.window() {
             let shot = window.global::<Screenshot>();
             show_area(&shot, capture.page, area);
-            shot.set_dragging(false);
-            shot.set_flashing(true);
+            flash(&shot);
             shot.set_active(false);
         }
     }
@@ -2890,6 +3268,7 @@ impl Viewer {
         show_area(&shot, capture.page, area);
         shot.set_dragging(true);
         shot.set_flashing(false);
+        shot.set_lit(false);
     }
 
     /// Lets the selection go.
@@ -2898,6 +3277,7 @@ impl Viewer {
             let mut selection = self.selection.borrow_mut();
             selection.range = None;
             selection.drag = None;
+            selection.pending_link = None;
         }
         self.drag_scroll.stop();
         self.show_selection();
@@ -2913,10 +3293,11 @@ impl Viewer {
             let mut selection = self.selection.borrow_mut();
             selection.unit = Unit::Char;
             selection.drag = None;
-            selection.range = Some((
-                TextPos { page: 0, byte: 0 },
-                TextPos { page: last, byte: search.index[last].len() },
-            ));
+            let end = |page: usize, byte: usize| {
+                let place = TextPos { page, byte };
+                End { caret: place, character: place }
+            };
+            selection.range = Some((end(0, 0), end(last, search.index[last].len())));
         }
         self.drag_scroll.stop();
         self.show_selection();
@@ -2944,25 +3325,20 @@ impl Viewer {
     fn bounds(&self, index: &[PageText]) -> Option<(TextPos, TextPos)> {
         let selection = self.selection.borrow();
         let (anchor, focus) = selection.range?;
-        let (mut start, mut end) = if anchor <= focus { (anchor, focus) } else { (focus, anchor) };
-        if index.len() <= end.page {
+        if index.len() <= anchor.caret.page.max(focus.caret.page) {
             return None;
         }
-        let grow = |text: &PageText, byte: usize| match selection.unit {
-            Unit::Char => (byte, byte),
-            Unit::Word => text.word_at(byte),
-            Unit::Line => text.line_at(byte),
+        let reach = |end: End| {
+            let TextPos { page, byte } = end.character;
+            let (from, to) = match selection.unit {
+                Unit::Char => return (end.caret, end.caret),
+                Unit::Word => index[page].word_at(byte),
+                Unit::Line => index[page].line_at(byte),
+            };
+            (TextPos { page, byte: from }, TextPos { page, byte: to })
         };
-        start.byte = grow(&index[start.page], start.byte).0;
-        // The focus of a drag sits just past what it reached, so the unit
-        // it ends in is the one the character before it is in, unless the
-        // selection is empty. That character may take more than one byte.
-        let last = if end > start {
-            index[end.page].text.floor_char_boundary(end.byte.saturating_sub(1))
-        } else {
-            end.byte
-        };
-        end.byte = grow(&index[end.page], last).1.max(end.byte);
+        let (anchor, focus) = (reach(anchor), reach(focus));
+        let (start, end) = (anchor.0.min(focus.0), anchor.1.max(focus.1));
         (start < end).then_some((start, end))
     }
 
@@ -3000,7 +3376,7 @@ impl Viewer {
     /// or the nearest place when the point is off that page: on the page
     /// under it, or the nearest page, and on the nearest line there. `None`
     /// when that page has no text, or none indexed yet.
-    fn resolve(&self, page: usize, x: f32, y: f32) -> Option<TextPos> {
+    fn resolve(&self, page: usize, x: f32, y: f32) -> Option<End> {
         let inner = self.inner.borrow();
         let search = self.search.borrow();
         let &(width, height) = inner.pages_pt.get(page)?;
@@ -3020,8 +3396,11 @@ impl Viewer {
                 ((doc_y - target_y) / density).clamp(0.0, height),
             )
         };
-        let byte = search.index.get(page)?.position_at(x, y)?;
-        Some(TextPos { page, byte })
+        let (caret, character) = search.index.get(page)?.position_at(x, y)?;
+        Some(End {
+            caret: TextPos { page, byte: caret },
+            character: TextPos { page, byte: character },
+        })
     }
 
     /// Moves the focus to where the drag is now.
@@ -3054,18 +3433,21 @@ impl Viewer {
         }
     }
 
-    /// The pages moved up by `scrolled` logical pixels under a still pointer,
-    /// so the drag is that much further down the page it began on.
-    fn drag_moved_by(&self, scrolled: f32) {
-        if scrolled == 0.0 {
+    /// The pages moved left by `across` and up by `down` logical pixels under
+    /// a still pointer, so the drag is that much further right and down the
+    /// page it began on.
+    fn drag_moved_by(&self, (across, down): (f32, f32)) {
+        if (across, down) == (0.0, 0.0) {
             return;
         }
         {
             let mut selection = self.selection.borrow_mut();
-            let Some((page, _, y)) = &mut selection.drag else {
+            let Some((page, x, y)) = &mut selection.drag else {
                 return;
             };
-            *y += scrolled / page_density(&self.inner.borrow(), *page);
+            let density = page_density(&self.inner.borrow(), *page);
+            *x += across / density;
+            *y += down / density;
         }
         self.follow_drag();
     }
@@ -3127,33 +3509,84 @@ impl Viewer {
             if scrolled == 0.0 {
                 viewer.drag_scroll.stop();
             }
-            viewer.drag_moved_by(scrolled);
+            viewer.drag_moved_by((0.0, scrolled));
         });
     }
 
     /// Scrolls so the hit at `index` is in view, a third of the way down the
     /// view where there is room, with its page as the one being read.
     fn go_to_hit(&self, index: usize) {
-        let (page, top_pt) = {
+        let (page, area) = {
             let search = self.search.borrow();
             let Some(hit) = search.hits.get(index) else {
                 return;
             };
             let areas = search.index[hit.page].areas(hit.start, hit.end);
-            (hit.page, areas.first().map_or(0.0, |area| area.y))
+            (hit.page, areas.first().copied())
         };
-        self.nav_to_point(page, Some(top_pt));
+        self.show_point(page, area.map_or(0.0, |area| area.y));
+        if let Some(area) = area {
+            self.show_across(page, area.x, area.x + area.width);
+        }
     }
 
-    /// Scrolls so `page` is in view, with its top at the top of the view,
-    /// or with `top_pt` points down it a third of the way down the view
-    /// where there is room, as a link or a search hit asks, and with the
-    /// page as the one being read.
+    /// Scrolls the view sideways so that the part of `page` from `left_pt` to
+    /// `right_pt` points across it is in view, in the middle where there is
+    /// room, unless it is in view already.
+    fn show_across(&self, page: usize, left_pt: f32, right_pt: f32) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let target = {
+            let inner = self.inner.borrow();
+            let (Some(&(row, is_right)), Some((view_w, _))) =
+                (inner.page_loc.get(page), inner.view)
+            else {
+                return;
+            };
+            let spec = &inner.specs[row];
+            let density = page_density(&inner, page);
+            let spacing = if spec.right.is_some() { inner.spread_spacing } else { 0.0 };
+            let page_x =
+                if is_right { inner.pages_pt[spec.left].0 * density + spacing } else { 0.0 };
+            // The list's content is as wide as a usual row, with the others
+            // centred in it, and its offset across is its own.
+            let (content_w, row_x, scroll_x) = if inner.continuous {
+                let content_w = list_content_width(&inner);
+                let row_w = row_dims(&inner.pages_pt, spec).0 * density + spacing;
+                (content_w, (content_w - row_w) / 2.0, -window.get_scroll_x())
+            } else {
+                (paged_content_size(&inner).0, 0.0, inner.paged_scroll_x)
+            };
+            let left = row_x + page_x + left_pt * density;
+            let right = row_x + page_x + right_pt * density;
+            if left >= scroll_x && right <= scroll_x + view_w {
+                return;
+            }
+            // One wider than the view starts at the view's left edge.
+            ((left + right - view_w) / 2.0).min(left).clamp(0.0, (content_w - view_w).max(0.0))
+        };
+        if self.inner.borrow().continuous {
+            window.set_scroll_x(-target);
+        } else {
+            self.inner.borrow_mut().paged_scroll_x = target;
+            self.push_paged_offsets();
+        }
+    }
+
+    /// Navigates to `page`, or to `top_pt` points down it, as a link asks.
     pub fn nav_to_point(&self, page: usize, top_pt: Option<f32>) {
         let Some(top_pt) = top_pt else {
             self.nav_to_page(page);
             return;
         };
+        self.moved_on();
+        self.show_point(page, top_pt);
+    }
+
+    /// Scrolls so `top_pt` points down `page` is in view, a third of the way
+    /// down it where there is room, with the page as the one being read.
+    fn show_point(&self, page: usize, top_pt: f32) {
         let (row, continuous) = {
             let mut inner = self.inner.borrow_mut();
             let Some(&(row, _)) = inner.page_loc.get(page) else {
@@ -3235,7 +3668,7 @@ impl Viewer {
 
     /// Requests the current row (high priority) plus a few neighbors on each
     /// side as prefetch, each unless already rendered at the current scale.
-    /// Used by paged mode and one-shot navigation.
+    /// Used by paged mode.
     fn request_current_row(&self) {
         let (visible, neighbors) = {
             let inner = self.inner.borrow();
@@ -3254,12 +3687,6 @@ impl Viewer {
             (visible, neighbors)
         };
         self.dispatch(&visible, &neighbors);
-    }
-
-    fn request_current_row_if_paged(&self) {
-        if !self.inner.borrow().continuous {
-            self.request_current_row();
-        }
     }
 
     fn send(&self, page: usize, scale: f32, prefetch: bool) {
@@ -3306,30 +3733,11 @@ impl Viewer {
         }
     }
 
-    /// Publishes the page number shown by the toolbar. Normally the page at the
-    /// top of the view, and of a spread there the one the reader asked for. At
-    /// the very bottom of the document it reports the last page, so "End" reads
-    /// as the last page even in spread mode (where the top row's left page
-    /// would otherwise be one short).
+    /// Publishes the page number shown by the toolbar, that of the page being
+    /// read (see [`Viewer::reading_page`]), or 0 in a document without pages.
     fn update_current_page(&self) {
-        let page = {
-            let inner = self.inner.borrow();
-            let last_row = inner.specs.len().saturating_sub(1);
-            let at_end = if inner.continuous {
-                let max = max_scroll_px(&inner);
-                max > 0.0 && inner.scroll_px >= max - 1.0
-            } else {
-                inner.current_row == last_row
-            };
-            if at_end {
-                inner.pages_pt.len() as i32
-            } else {
-                inner
-                    .specs
-                    .get(inner.current_row)
-                    .map_or(0, |spec| reading_page_in(&inner, spec) as i32 + 1)
-            }
-        };
+        let empty = self.inner.borrow().specs.is_empty();
+        let page = if empty { 0 } else { self.reading_page() as i32 + 1 };
         if let Some(window) = self.window() {
             window.set_current_page(page);
         }
@@ -3439,6 +3847,29 @@ mod tests {
         viewer.on_page_rendered(2, 1.0, image);
     }
 
+    /// Emptying the cache also drops what the worker was asked for, so the
+    /// pages still wanted have to be asked for after it.
+    #[test]
+    fn leaving_a_tab_empties_the_cache_before_asking_for_the_view() {
+        let window = window();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let viewer = Viewer::new(
+            &window,
+            vec![(600.0, 800.0); 10],
+            1.0,
+            workers(&window, sender),
+            &super::ViewSettings::default(),
+            super::ImageFilters::default(),
+        );
+        viewer.activate();
+        viewer.set_viewport(1000.0, 900.0);
+        while receiver.try_recv().is_ok() {}
+
+        viewer.deactivate();
+        assert!(matches!(receiver.try_recv(), Ok(WorkerMessage::ClearCache)));
+        assert!(matches!(receiver.try_recv(), Ok(WorkerMessage::Render(_))));
+    }
+
     /// go_to_page parses, clamps, and reports the resulting page.
     #[test]
     fn go_to_page_parses_and_clamps() {
@@ -3528,6 +3959,13 @@ mod tests {
             .collect();
         let specs = build_row_specs(pages.len(), Spread::None);
         assert_eq!(reference_dims(&specs, &pages), (792.0, 792.0));
+    }
+
+    #[test]
+    fn one_portrait_and_one_landscape_page_both_count() {
+        let pages = [(595.0, 842.0), (842.0, 595.0)];
+        let specs = build_row_specs(pages.len(), Spread::None);
+        assert_eq!(reference_dims(&specs, &pages), (842.0, 842.0));
     }
 
     #[test]

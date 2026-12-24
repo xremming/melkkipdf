@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Builds target/MelkkiPDF.app.
 #
-# By default the bundle is for the host's architecture and signed ad hoc,
-# which is enough to run it on the machine that built it. A release sets:
+# The bundle is signed ad hoc, which is enough to run it on the machine that
+# built it, and is by default for that machine's architecture. A release sets:
 #
 #   MACOS_ARCHS              The architectures to build, as Rust names them,
 #                            such as "aarch64 x86_64" for a universal binary.
 #                            Each needs its target: rustup target add
 #                            x86_64-apple-darwin aarch64-apple-darwin.
-#   MACOS_SIGNING_IDENTITY   The Developer ID Application certificate to sign
-#                            with, by name or SHA-1, from the keychain.
 #
-# dmg.sh then packs the bundle into a disk image and notarizes both.
+# dmg.sh then signs the bundle for a release, packs it into a disk image and
+# notarizes both, on its own so that a release can build without the signing
+# certificate anywhere near the code it downloads and runs.
 #
 # Needs rsvg-convert (brew install librsvg) to render the icon, and downloads
 # the embedding model, half a gigabyte, the first time.
@@ -69,8 +69,11 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/MelkkiPDF.icns"
 
-# The Alternate rank lists the viewer under Open With without taking over as
-# the default for PDFs; the user can still choose it as the default in Finder.
+# The document types are what DOCUMENT_KINDS in src/lib.rs offers in the open
+# dialog; keep them equal. The Alternate rank lists the viewer under Open With
+# without taking over as the default for any of them; the user can still choose
+# it as the default in Finder. The imported types are the ones macOS has no name
+# for, under the names other applications give them.
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -94,7 +97,105 @@ cat > "$app/Contents/Info.plist" <<EOF
             <key>CFBundleTypeName</key><string>PDF Document</string>
             <key>CFBundleTypeRole</key><string>Viewer</string>
             <key>LSHandlerRank</key><string>Alternate</string>
-            <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.adobe.pdf</string>
+                <string>com.adobe.illustrator.ai-image</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>XPS Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.microsoft.xps</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>E-book</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.idpf.epub-container</string>
+                <string>org.mobipocket.mobi</string>
+                <string>org.fictionbook.fb2</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Office Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.openxmlformats.wordprocessingml.document</string>
+                <string>org.openxmlformats.spreadsheetml.sheet</string>
+                <string>org.openxmlformats.presentationml.presentation</string>
+                <string>com.hancom.hwpx</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Web Page</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.html</string>
+                <string>public.xhtml</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Plain Text</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.plain-text</string>
+            </array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.microsoft.xps</string>
+            <key>UTTypeDescription</key><string>XPS Document</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>xps</string><string>oxps</string></array>
+                <key>public.mime-type</key><array><string>application/vnd.ms-xpsdocument</string><string>application/oxps</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.mobipocket.mobi</string>
+            <key>UTTypeDescription</key><string>Mobipocket E-book</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>mobi</string><string>prc</string></array>
+                <key>public.mime-type</key><array><string>application/x-mobipocket-ebook</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.fictionbook.fb2</string>
+            <key>UTTypeDescription</key><string>FictionBook E-book</string>
+            <key>UTTypeConformsTo</key><array><string>public.xml</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>fb2</string></array>
+                <key>public.mime-type</key><array><string>application/x-fictionbook+xml</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.hancom.hwpx</string>
+            <key>UTTypeDescription</key><string>HWPX Document</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.composite-content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>hwpx</string></array>
+                <key>public.mime-type</key><array><string>application/x-hwpx</string></array>
+            </dict>
         </dict>
     </array>
 </dict>
@@ -103,12 +204,7 @@ EOF
 
 # The hardened runtime is what notarization requires; an ad hoc build runs
 # under it too, so whatever it would stop shows up before a release does.
-if [[ -n ${MACOS_SIGNING_IDENTITY:-} ]]; then
-    echo "Signing the bundle with $MACOS_SIGNING_IDENTITY."
-    codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$app"
-else
-    echo "Signing the bundle ad hoc."
-    codesign --force --options runtime --sign - "$app"
-fi
+echo "Signing the bundle ad hoc."
+codesign --force --options runtime --sign - "$app"
 
 echo "Done. Run it with: open $app"

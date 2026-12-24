@@ -3,6 +3,7 @@
 
 use melkkipdf::Spread;
 use melkkipdf::testing::Harness;
+use slint::Model;
 
 #[test]
 fn initial_state_is_single_continuous() {
@@ -56,4 +57,13 @@ fn switching_spread_clamps_the_current_page() {
     // Fewer rows after pairing; the current page must stay in range.
     h.viewer.set_spread(Spread::Odd);
     assert!(h.current_page() >= 1 && h.current_page() <= 9);
+}
+
+#[test]
+fn a_portrait_and_a_landscape_page_both_show() {
+    let h = Harness::with_pages(vec![(595.0, 842.0), (842.0, 595.0)]);
+    h.viewport(1000.0, 800.0);
+    let scales: Vec<f32> = h.window.get_rows().iter().map(|row| row.scale).collect();
+    assert_eq!(scales, [1.0, 1.0], "a page was shrunk to fit the other");
+    assert!(h.density() > 0.0 && h.window.get_row_height_pt() > 0.0);
 }

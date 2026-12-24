@@ -87,3 +87,7 @@ i-slint-core = { version = "1.19", default-features = false }
 # The quantize_model example, which the flatpak and the macOS bundle run on
 # the embedding model they ship. The version model2vec-rs reads with.
 safetensors = "0.5"
+
+# Our copy of MuPDF's bindings; see vendor/README.md.
+[patch.crates-io]
+mupdf = { path = "vendor/mupdf" }

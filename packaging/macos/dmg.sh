@@ -3,10 +3,11 @@
 # target/MelkkiPDF-<version>.dmg: a disk image holding the app beside a link
 # to Applications to drag it onto.
 #
-# A release also sets what build-app.sh signed the app with,
-# MACOS_SIGNING_IDENTITY, to sign the image, and an App Store Connect API key
-# to notarize with:
+# A release also sets the certificate to sign the app and the image with, and an
+# App Store Connect API key to notarize them with:
 #
+#   MACOS_SIGNING_IDENTITY   The Developer ID Application certificate, by name
+#                            or SHA-1, from the keychain.
 #   NOTARY_KEY_PATH          The key's .p8 file.
 #   NOTARY_KEY_ID            Its ID.
 #   NOTARY_ISSUER_ID         The team's issuer ID.
@@ -36,6 +37,12 @@ if [[ -n ${NOTARY_KEY_PATH:-} ]]; then
         exit 1
     fi
     notarizing=1
+fi
+
+# In place of the ad hoc signature build-app.sh left.
+if [[ -n ${MACOS_SIGNING_IDENTITY:-} ]]; then
+    echo "Signing $app with $MACOS_SIGNING_IDENTITY."
+    codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$app"
 fi
 
 staging=$(mktemp -d)

@@ -225,6 +225,167 @@ fn live_mode_zoom_and_fit_changes_keep_the_page() {
     }
 }
 
+/// Moves the list to `offset` as the wheel does.
+fn scroll_to(t: &Tabs, offset: f32) {
+    t.viewer(0).user_scrolled();
+    t.window.set_scroll_y(-offset);
+    pump(t);
+}
+
+#[test]
+fn the_page_being_read_at_the_end_follows_the_reader() {
+    let t = live();
+    // Slides of which between two and three fit the view.
+    t.open_sized("deck.pdf", 40, 800.0, 300.0);
+    pump(&t);
+    let reading = |page: i32, context: &str| {
+        pump(&t);
+        assert_eq!(t.window.get_current_page(), page, "{context}");
+        assert_eq!(t.viewer(0).reading_page() as i32 + 1, page, "{context}");
+    };
+    t.viewer(0).nav_end();
+    reading(40, "End");
+    let end = -t.window.get_scroll_y();
+
+    // The page asked for is the one being read, though the end of the
+    // document keeps it from the top of the view.
+    for page in ["39", "40"] {
+        t.viewer(0).go_to_page(page);
+        reading(page.parse().unwrap(), "asked for");
+        assert_eq!(-t.window.get_scroll_y(), end, "the view moved");
+    }
+
+    // Scrolling away gives the page at the top, and scrolling back down the
+    // last one, whatever was asked for before.
+    t.viewer(0).go_to_page("39");
+    pump(&t);
+    scroll_to(&t, 0.0);
+    reading(1, "scrolled to the start");
+    scroll_to(&t, end - 100.0);
+    reading(37, "scrolled near the end");
+    scroll_to(&t, end);
+    reading(40, "scrolled to the end");
+    t.viewer(0).nav_line(-1);
+    reading(37, "a line up");
+    t.viewer(0).nav_line(1);
+    reading(40, "a line down");
+
+    // It is also the page that stays when the layout changes, and the one
+    // remembered for the next time.
+    assert_eq!(t.viewer(0).settings().page, 39);
+    t.viewer(0).set_continuous(false);
+    reading(40, "paged");
+    t.viewer(0).set_continuous(true);
+    reading(40, "continuous again");
+    t.viewer(0).zoom_out();
+    reading(40, "zoomed out");
+
+    // Page Down goes on to the last page and stays there, and Page Up
+    // scrolls back to the start of the page at the top.
+    t.viewer(0).fit_page();
+    t.viewer(0).go_to_page("39");
+    pump(&t);
+    for step in 0..3 {
+        t.viewer(0).nav_page(1);
+        reading(40, &format!("page down {step}"));
+    }
+    t.viewer(0).nav_page(-1);
+    pump(&t);
+    assert!(-t.window.get_scroll_y() < end, "page up did not scroll");
+    reading(38, "page up");
+}
+
+#[test]
+fn every_page_can_be_read_in_a_document_all_in_view() {
+    let t = live();
+    t.open_sized("strips.pdf", 3, 800.0, 100.0);
+    pump(&t);
+    assert_eq!(t.window.get_current_page(), 1);
+    for page in ["3", "2", "1"] {
+        t.viewer(0).go_to_page(page);
+        pump(&t);
+        assert_eq!(t.window.get_current_page().to_string(), page);
+    }
+    t.viewer(0).nav_end();
+    pump(&t);
+    assert_eq!(t.window.get_current_page(), 3);
+    t.viewer(0).nav_home();
+    pump(&t);
+    assert_eq!(t.window.get_current_page(), 1);
+}
+
+#[test]
+fn the_last_spread_reads_as_the_page_asked_for() {
+    for continuous in [true, false] {
+        let h = Harness::uniform(40, 600.0, 800.0);
+        h.viewport(1000.0, 900.0);
+        h.viewer.set_spread(Spread::Odd);
+        h.viewer.set_continuous(continuous);
+        let reading = |page: i32| {
+            settle(&h);
+            assert_eq!(h.current_page(), page);
+            assert_eq!(h.viewer.reading_page() as i32 + 1, page);
+        };
+        h.viewer.go_to_page("39");
+        reading(39);
+        h.viewer.nav_end();
+        reading(40);
+        h.viewer.nav_page(-1);
+        reading(37);
+        h.viewer.nav_page(1);
+        reading(40);
+        h.viewer.go_to_page("2");
+        h.viewer.nav_home();
+        reading(1);
+    }
+}
+
+#[test]
+fn a_view_brought_to_the_end_by_a_resize_or_a_zoom_reads_the_last_page() {
+    let t = live();
+    t.open_sized("deck.pdf", 40, 800.0, 300.0);
+    pump(&t);
+    let resize = |height: f32| {
+        t.window.window().set_size(slint::LogicalSize::new(1000.0, height));
+        pump(&t);
+    };
+    let reading = |page: i32, context: &str| {
+        pump(&t);
+        assert_eq!(t.window.get_current_page(), page, "{context}");
+        assert_eq!(t.viewer(0).reading_page() as i32 + 1, page, "{context}");
+    };
+    t.viewer(0).nav_end();
+    reading(40, "End");
+    resize(600.0);
+    resize(900.0);
+    reading(40, "made shorter and tall again");
+
+    let viewer = t.viewer(0);
+    let pinch = || {
+        viewer.pinch_started();
+        viewer.pinch_moved(0.8, 0.0, 0.0);
+        viewer.pinch_ended();
+    };
+    let zooms: [(&str, &dyn Fn()); 2] =
+        [("zooming out", &|| viewer.zoom_out()), ("a pinch", &pinch)];
+    for (name, zoom_out) in zooms {
+        viewer.fit_width();
+        viewer.go_to_page("36");
+        reading(36, name);
+        for _ in 0..6 {
+            zoom_out();
+            pump(&t);
+        }
+        reading(40, name);
+    }
+
+    // A page asked for near the end is the one read until the reader goes on.
+    t.viewer(0).go_to_page("39");
+    reading(39, "asked for");
+    t.viewer(0).nav_line(1);
+    reading(40, "a line down");
+}
+
 #[test]
 fn live_switching_tabs_keeps_each_tabs_page() {
     let t = live();

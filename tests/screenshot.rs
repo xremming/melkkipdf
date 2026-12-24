@@ -7,7 +7,9 @@
 
 mod common;
 
+use common::pointer::{self, touch};
 use common::{Scratch, write_text_pdf};
+use i_slint_core::input::TouchPhase;
 use melkkipdf::testing::{Area, Harness, Shot, Tabs};
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
@@ -81,6 +83,129 @@ fn a_drag_past_the_page_is_cut_at_its_edge_and_snaps_near_it() {
     drag(&h, 1, (3.0, 100.0), (597.0, 200.0));
     let requests = h.take_screenshot_requests();
     assert_eq!(requests[0].shot, Shot::Area(area(0.0, 100.0, PAGE.0, 100.0)));
+}
+
+#[test]
+fn a_drag_along_a_straight_line_takes_the_whole_page() {
+    let h = harness();
+    drag(&h, 0, (100.0, 100.0), (105.0, 100.0));
+    assert_eq!(h.take_screenshot_requests()[0].shot, Shot::Page);
+    assert_eq!(h.screenshot_outline(), Some((0, area(0.0, 0.0, PAGE.0, PAGE.1), true)));
+}
+
+#[test]
+fn scrolling_across_during_a_drag_takes_its_end_along() {
+    let h = harness();
+    h.viewer.set_continuous(false);
+    while h.density() * PAGE.0 < 1200.0 {
+        h.viewer.zoom_in();
+    }
+    h.viewer.capture_from(0, 100.0, 100.0);
+    h.viewer.capture_to(200.0, 200.0);
+    h.viewer.capture_scroll(-50.0 * h.density(), 0.0, false);
+    let (_, outlined, _) = h.screenshot_outline().expect("no outline");
+    assert!((outlined.width - 150.0).abs() < 0.01, "the outline is {outlined:?}");
+    assert_eq!(outlined.height, 100.0);
+}
+
+/// A shown window in screenshot mode.
+fn shown(continuous: bool) -> Tabs {
+    let t = Tabs::new();
+    t.open("a.pdf", 10);
+    pointer::show(&t);
+    t.viewer(0).set_continuous(continuous);
+    pointer::pump(&t);
+    t.window.global::<melkkipdf::testing::Screenshot>().set_active(true);
+    t
+}
+
+#[test]
+fn a_drag_scrolled_away_from_its_page_still_ends_with_a_shot() {
+    let t = shown(true);
+    let from = pointer::on_top_page(&t, 100.0, 700.0);
+    pointer::press(&t, from);
+    let to = (from.0 + 50.0, from.1 + 20.0);
+    pointer::move_to(&t, to);
+    for _ in 0..4 {
+        pointer::wheel(&t, to, 0.0, -1000.0);
+        pointer::pump(&t);
+    }
+    // Let go of below the window, where there is no page.
+    pointer::release(&t, (to.0, 1000.0));
+    assert!(!t.viewer(0).capturing());
+    let requests = t.take_screenshot_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].page, 0);
+    let Shot::Area(shot) = requests[0].shot else { panic!("took {:?}", requests[0].shot) };
+    assert!((shot.x - 100.0).abs() < 0.5 && (shot.y - 700.0).abs() < 0.5, "took {shot:?}");
+    let width = 50.0 / t.window.get_density();
+    assert!((shot.width - width).abs() < 0.5 && (shot.height - 100.0).abs() < 0.5, "took {shot:?}");
+}
+
+#[test]
+fn a_pinch_takes_no_screenshot() {
+    let t = shown(false);
+    let (x, y) = pointer::on_top_page(&t, 100.0, 100.0);
+    touch(&t, 0, (x, y), TouchPhase::Started);
+    touch(&t, 1, (x, y + 200.0), TouchPhase::Started);
+    touch(&t, 1, (x, y + 250.0), TouchPhase::Moved);
+    touch(&t, 1, (x, y + 250.0), TouchPhase::Ended);
+    touch(&t, 0, (x, y), TouchPhase::Ended);
+    pointer::pump(&t);
+    assert!(t.take_screenshot_requests().is_empty());
+    let mode = t.window.global::<melkkipdf::testing::Screenshot>();
+    assert!(!mode.get_dragging(), "the outline is still there");
+    assert!(mode.get_active(), "the mode ended without a shot");
+}
+
+#[test]
+fn a_touch_that_is_no_tap_takes_no_screenshot() {
+    for continuous in [false, true] {
+        let t = shown(continuous);
+        let place = pointer::on_top_page(&t, 100.0, 100.0);
+        let below = (place.0, place.1 + 200.0);
+        // Taken by the system, and two fingers that lift again.
+        touch(&t, 0, place, TouchPhase::Started);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Cancelled);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Started);
+        pointer::pump(&t);
+        touch(&t, 1, below, TouchPhase::Started);
+        touch(&t, 1, below, TouchPhase::Ended);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Ended);
+        pointer::pump(&t);
+        assert!(t.take_screenshot_requests().is_empty());
+        let mode = t.window.global::<melkkipdf::testing::Screenshot>();
+        assert!(!mode.get_dragging(), "the outline is still there");
+        assert!(mode.get_active(), "the mode ended without a shot");
+
+        touch(&t, 0, place, TouchPhase::Started);
+        pointer::pump(&t);
+        touch(&t, 0, place, TouchPhase::Ended);
+        assert_eq!(t.take_screenshot_requests().len(), 1, "the next tap took no screenshot");
+    }
+}
+
+#[test]
+fn a_pinch_on_the_trackpad_does_not_end_a_drag() {
+    for continuous in [false, true] {
+        let t = shown(continuous);
+        let from = pointer::on_top_page(&t, 100.0, 100.0);
+        pointer::press(&t, from);
+        pointer::move_to(&t, (from.0 + 50.0, from.1 + 50.0));
+        pointer::pinch(&t, (from.0 + 50.0, from.1 + 50.0));
+        pointer::move_to(&t, (from.0 + 100.0, from.1 + 80.0));
+        pointer::release(&t, (from.0 + 100.0, from.1 + 80.0));
+        let requests = t.take_screenshot_requests();
+        assert_eq!(requests.len(), 1, "continuous: {continuous}");
+        let Shot::Area(shot) = requests[0].shot else { panic!("took {:?}", requests[0].shot) };
+        let density = t.window.get_density();
+        assert!((shot.width - 100.0 / density).abs() < 0.5, "took {shot:?}");
+        // The list sits 2 pixels into its place on macOS.
+        assert!((shot.height - 80.0 / density).abs() < 2.5, "took {shot:?}");
+    }
 }
 
 #[test]

@@ -26,14 +26,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       - run: mise run fmt:check
 
   shellcheck:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       - run: mise run lint:shell
 
   # The third-party licences are generated from Cargo.lock and committed, and
@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       - run: mise run --force licenses
       - run: git diff --exit-code packaging/common/third-party-licenses.txt
 
@@ -50,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
       # mupdf-sys generates its bindings with bindgen, which needs libclang,
       # and the viewer links fontconfig for font discovery.
@@ -63,7 +63,7 @@ jobs:
       # on the toolchain, the lock file and the job. Only what dependencies
       # produced is kept, so the crate's own rebuild stays cheap to store.
       - name: Restore the cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: mise run clippy
 
@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
       - name: Install build dependencies
         run: |
@@ -82,7 +82,7 @@ jobs:
       # on the toolchain, the lock file and the job. Only what dependencies
       # produced is kept, so the crate's own rebuild stays cheap to store.
       - name: Restore the cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The integration tests drive the real layout through
       # i-slint-backend-testing, so they need no display.
@@ -95,13 +95,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
       - name: Install build dependencies
         run: brew install librsvg
 
       - name: Restore the cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Restore the embedding model
         uses: actions/cache@v6
@@ -118,7 +118,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
       - name: Install flatpak-builder
         run: |
@@ -134,7 +134,7 @@ jobs:
 
       - run: mise run flatpak:runtime
 
-      # The same script a release runs, so the publish path itself is covered.
+      # The same scripts a release runs, so the publish path itself is covered.
       # No signing key in the environment, so the repo comes out unsigned.
       - run: mise run flatpak:build
 

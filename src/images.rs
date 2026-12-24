@@ -11,6 +11,7 @@
 //! sees. It runs on whichever thread owns the page.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +24,8 @@ use mupdf::{ColorParams, Colorspace, Device, Document, Error, Image, Matrix, Pag
 use slint::Weak;
 
 use crate::MainWindow;
-use crate::search::Area;
+use crate::render::page_count;
+use crate::search::{Area, AtEnd};
 
 /// An image embedded in the document and drawn on a page: where it is
 /// drawn, how many pixels it has of its own, which is what copying it
@@ -219,11 +221,13 @@ pub fn draw(image: &Image, width: f32, height: f32) -> Result<Pixmap, Error> {
 const CATALOGUE_BATCH: Duration = Duration::from_millis(100);
 
 /// Pages a document's cataloguer has read: the images of each of the pages
-/// from `first_page` on.
+/// from `first_page` on. The last message says the cataloguer has `ended`,
+/// whether or not it got to every page.
 pub struct Catalogued {
     pub doc: i32,
     pub first_page: usize,
     pub pages: Vec<Vec<ImageSpot>>,
+    pub ended: bool,
 }
 
 /// Keeps a document's cataloguer running. Dropping it, as closing the tab
@@ -244,7 +248,7 @@ impl Drop for CatalogueHandle {
 /// A page whose images cannot be read counts as having none. It is a
 /// thread apart from the indexer so that searching never waits on it.
 pub fn spawn_cataloguer(
-    path: String,
+    path: PathBuf,
     doc: i32,
     window: Weak<MainWindow>,
     sender: Sender<Catalogued>,
@@ -252,14 +256,18 @@ pub fn spawn_cataloguer(
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     thread::spawn(move || {
-        let document = match Document::open(&path) {
+        let _end = AtEnd(|| {
+            let _ = sender.send(Catalogued { doc, first_page: 0, pages: Vec::new(), ended: true });
+            let _ = window.upgrade_in_event_loop(|window| window.invoke_images_catalogued());
+        });
+        let document = match Document::open(path.as_path()) {
             Ok(document) => document,
             Err(err) => {
-                eprintln!("Failed to open {path} for its images: {err}.");
+                log!("Failed to open {} for its images: {err}.", path.display());
                 return;
             }
         };
-        let count = document.page_count().unwrap_or(0).max(0);
+        let count = page_count(&document).unwrap_or(0).max(0);
         let mut batch = Vec::new();
         let mut first_page = 0;
         let mut last_sent = Instant::now();
@@ -269,13 +277,17 @@ pub fn spawn_cataloguer(
             }
             let spots = document.load_page(index).and_then(|page| spots_on(&page));
             batch.push(spots.unwrap_or_else(|err| {
-                eprintln!("Failed to read the images of page {} of {path}: {err}.", index + 1);
+                log!(
+                    "Failed to read the images of page {} of {}: {err}.",
+                    index + 1,
+                    path.display()
+                );
                 Vec::new()
             }));
             if last_sent.elapsed() >= CATALOGUE_BATCH || index + 1 == count {
                 let pages = std::mem::take(&mut batch);
                 let sent = pages.len();
-                if sender.send(Catalogued { doc, first_page, pages }).is_err() {
+                if sender.send(Catalogued { doc, first_page, pages, ended: false }).is_err() {
                     return;
                 }
                 let _ = window.upgrade_in_event_loop(|window| window.invoke_images_catalogued());

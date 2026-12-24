@@ -16,15 +16,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs everything that is downloaded, from the tools to the crates' build
+  # scripts, so it is given no secret. The signing key above all: it cannot be
+  # replaced without breaking updates for everyone who has already installed.
   build:
     runs-on: ubuntu-latest
-    env:
-      BASE_URL: https://xremming.github.io/melkkipdf
-      GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
-      GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
       - name: Install flatpak-builder
         run: |
@@ -43,21 +42,71 @@ jobs:
 
       - run: mise run flatpak:runtime
 
-      - name: Import the signing key
-        if: env.GPG_PRIVATE_KEY != ''
-        run: |
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          mkdir --mode=700 --parents "$GNUPGHOME"
-          printenv GPG_PRIVATE_KEY | gpg --batch --import
-          echo "GPG_HOMEDIR=$GNUPGHOME" >> "$GITHUB_ENV"
-
-      - name: Build and lay out the site
-        run: mise run flatpak:build
+      - run: mise run flatpak:repo
 
       # Installs what was built and checks it runs and its metadata validates,
       # as CI does on every push; a release should not get less.
       - run: mise run flatpak:install
       - run: mise run flatpak:check
+
+      # As a tar, since an artifact keeps no empty directories and OSTree
+      # expects the ones it made.
+      - name: Pack the repo
+        run: tar --create --file "$RUNNER_TEMP/repo.tar" --directory packaging/flatpak repo
+
+      - name: Hand the repo to the signing job
+        uses: actions/upload-artifact@v7
+        with:
+          name: flatpak-repo
+          path: ${{ runner.temp }}/repo.tar
+
+  # Runs only the runner's own tools, Ubuntu's flatpak and this repository's
+  # publish.sh, which is called without mise so that nothing else comes along.
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: https://xremming.github.io/melkkipdf
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install flatpak
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes flatpak
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: flatpak-repo
+          path: ${{ runner.temp }}
+
+      # Away from the checkout, so nothing in it can replace a script that is
+      # yet to run.
+      - name: Unpack the repo
+        run: |
+          mkdir "$RUNNER_TEMP/flatpak"
+          tar --extract --file "$RUNNER_TEMP/repo.tar" --directory "$RUNNER_TEMP/flatpak"
+
+      # Without a key the repository is published unsigned.
+      - name: Import the signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
+        run: |
+          if [[ -z $GPG_PRIVATE_KEY ]]; then
+            echo "There is no signing key, so the repo stays unsigned."
+            exit 0
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir --mode=700 "$GNUPGHOME"
+          printenv GPG_PRIVATE_KEY | gpg --batch --import
+          echo "GPG_HOMEDIR=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "GPG_KEY_ID=$GPG_KEY_ID" >> "$GITHUB_ENV"
+
+      - name: Sign the repo and lay out the site
+        env:
+          REPO_DIR: ${{ runner.temp }}/flatpak/repo
+        run: packaging/flatpak/publish.sh
 
       - name: Upload the site
         uses: actions/upload-pages-artifact@v5
@@ -65,7 +114,7 @@ jobs:
           path: packaging/flatpak/site
 
   deploy:
-    needs: build
+    needs: sign
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

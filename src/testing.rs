@@ -445,6 +445,19 @@ pub struct Tabs {
     app: Rc<App>,
     // Kept so each document's render requests have a live receiver.
     receivers: RefCell<Vec<(Receiver<WorkerMessage>, Receiver<ThumbRequest>)>>,
+    // The fingers on the touchscreen (see [`Tabs::follow_touch`]).
+    fingers: RefCell<Vec<i32>>,
+}
+
+/// How long a test waits for the settings to be saved.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The saves asked for are waited for, so a test finds what a run left behind
+/// as it would be moments later.
+impl Drop for Tabs {
+    fn drop(&mut self) {
+        self.app.store.borrow_mut().flush(SAVE_TIMEOUT);
+    }
 }
 
 impl Default for Tabs {
@@ -478,7 +491,13 @@ impl Tabs {
     fn with_store_and_model(store: Store, model: EmbeddingModel) -> Self {
         let window = new_window();
         let app = App::new(&window, store, Clipboard::detached(), Opener::detached(), model);
-        Self { window, app, receivers: RefCell::new(Vec::new()) }
+        Self { window, app, receivers: RefCell::new(Vec::new()), fingers: RefCell::default() }
+    }
+
+    /// Reports `finger` of a touchscreen to the window as winit does, ahead of
+    /// Slint.
+    pub fn follow_touch(&self, finger: i32, phase: slint::winit_030::winit::event::TouchPhase) {
+        crate::follow_touch(&self.window, &mut self.fingers.borrow_mut(), finger, phase);
     }
 
     /// Opens a document of `count` pages named `title` in a new tab, as opening
@@ -539,12 +558,19 @@ impl Tabs {
     /// Starts opening a real file, leaving its tab loading until
     /// [`Tabs::finish_loading`].
     pub fn start_opening(&self, path: &Path) {
-        self.app.open(path.to_string_lossy().into_owned());
+        self.app.open(path.to_path_buf());
     }
 
     /// Waits for every document still loading to be read, and takes each in
     /// as the event loop would once its worker reports back.
     pub fn finish_loading(&self) {
+        self.finish_loading_after(|| {});
+    }
+
+    /// Like [`Tabs::finish_loading`], calling `meanwhile` once a document has
+    /// been read and before it is taken in, which is when its other workers
+    /// open the file.
+    pub fn finish_loading_after(&self, meanwhile: impl Fn()) {
         let loading = || self.app.tabs.borrow().iter().any(|tab| tab.loading.is_some());
         while loading() {
             let loaded = self
@@ -552,6 +578,7 @@ impl Tabs {
                 .loads
                 .recv_timeout(Duration::from_secs(30))
                 .expect("a document took too long to load");
+            meanwhile();
             self.app.finish_load(loaded);
         }
     }
@@ -617,6 +644,20 @@ impl Tabs {
         self.app.clipboard.copied()
     }
 
+    /// Drains and returns the 0-based pages every document opened with
+    /// [`Tabs::open`] has asked its worker to render, in order.
+    pub fn take_render_requests(&self) -> Vec<i32> {
+        let mut requests = Vec::new();
+        for (pages, _) in self.receivers.borrow().iter() {
+            while let Ok(message) = pages.try_recv() {
+                if let WorkerMessage::Render(request) = message {
+                    requests.push(request.page);
+                }
+            }
+        }
+        requests
+    }
+
     /// Drains and returns the screenshots every document opened with
     /// [`Tabs::open`] has asked its worker for, in order.
     pub fn take_screenshot_requests(&self) -> Vec<ScreenshotRequest> {
@@ -664,14 +705,21 @@ impl Tabs {
         self.app.take_screenshot(shot);
     }
 
-    /// Writes out what the app remembers, as it does when a tab closes, the
-    /// autosave timer fires or the window closes.
+    /// Writes out what the app remembers, as it does when the window closes.
+    /// Dropping the harness without it is how a run that crashed ends.
     pub fn save(&self) {
+        self.app.quit();
+    }
+
+    /// Writes out what the app remembers, as it does while it runs, when a
+    /// tab closes or the autosave timer fires, and waits until it has.
+    pub fn autosave(&self) {
         self.app.save();
+        self.app.store.borrow_mut().flush(SAVE_TIMEOUT);
     }
 
     /// Reopens the tabs saved last time, as a real run does on start, and
-    /// waits for their documents to load.
+    /// waits for the document of the one shown to load.
     pub fn restore(&self) {
         self.app.restore_session();
         self.finish_loading();
@@ -685,6 +733,11 @@ impl Tabs {
     /// The viewer of the tab at `index`. Panics while its document is loading.
     pub fn viewer(&self, index: usize) -> Rc<Viewer> {
         self.app.tabs.borrow()[index].viewer.clone().expect("the document is still loading")
+    }
+
+    /// Whether each tab's document has been loaded, in tab order.
+    pub fn loaded(&self) -> Vec<bool> {
+        self.app.tabs.borrow().iter().map(|tab| tab.viewer.is_some()).collect()
     }
 
     /// The titles the tab strip shows, in order.

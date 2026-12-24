@@ -1,6 +1,6 @@
 //! What the viewer has to tell macOS, or hear from it, that winit leaves out:
-//! the documents the app bundle is asked to open, and when nothing is being
-//! typed into.
+//! the documents the app bundle is asked to open, that the app is about to
+//! quit, and when nothing is being typed into.
 //!
 //! Finder, `open` and the Dock do not pass a document on the command line; they
 //! send an "open documents" Apple Event to the running app instead. winit does
@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplicationWillFinishLaunchingNotification, NSTextInputContext, NSView};
+use objc2_app_kit::{
+    NSApplicationWillFinishLaunchingNotification, NSApplicationWillTerminateNotification,
+    NSTextInputContext, NSView,
+};
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter,
 };
@@ -27,6 +30,7 @@ const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 
 struct Ivars {
     on_open: Box<dyn Fn(PathBuf)>,
+    on_quit: Box<dyn Fn()>,
 }
 
 define_class!(
@@ -35,9 +39,9 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = Ivars]
-    struct OpenDocumentsHandler;
+    struct AppHandler;
 
-    impl OpenDocumentsHandler {
+    impl AppHandler {
         #[unsafe(method(applicationWillFinishLaunching:))]
         fn will_finish_launching(&self, _notification: &NSNotification) {
             let manager = NSAppleEventManager::sharedAppleEventManager();
@@ -52,6 +56,11 @@ define_class!(
                     andEventID: OPEN_DOCUMENTS,
                 ];
             }
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            (self.ivars().on_quit)();
         }
 
         #[unsafe(method(handleOpenDocuments:withReplyEvent:))]
@@ -79,30 +88,43 @@ define_class!(
         }
     }
 
-    unsafe impl NSObjectProtocol for OpenDocumentsHandler {}
+    unsafe impl NSObjectProtocol for AppHandler {}
 );
 
 /// Calls `on_open` with each document macOS asks the app to open, both the one
-/// it was launched with and any sent to it while running.
+/// it was launched with and any sent to it while running, and `on_quit` when
+/// the app is about to quit.
+///
+/// Quitting from the menu, with Cmd+Q, from the Dock or by logging out never
+/// returns from the event loop: AppKit exits the process from inside it, once
+/// it has said that it will. Only closing the window ends the loop.
 ///
 /// Must be called before the event loop starts. Apple's documented place to
 /// install the handler is when launching is about to finish: after AppKit has
 /// installed its default handlers and before it delivers the launch document.
-pub fn on_open_document(on_open: impl Fn(PathBuf) + 'static) {
+pub fn handle_app_events(on_open: impl Fn(PathBuf) + 'static, on_quit: impl Fn() + 'static) {
     let mtm = MainThreadMarker::new().expect("must be called on the main thread");
-    let handler = OpenDocumentsHandler::alloc(mtm).set_ivars(Ivars { on_open: Box::new(on_open) });
+    let handler = AppHandler::alloc(mtm)
+        .set_ivars(Ivars { on_open: Box::new(on_open), on_quit: Box::new(on_quit) });
     // SAFETY: NSObject's init takes no arguments and returns the initialised
     // object, and the ivars were set above, as define_class! requires before
     // calling the superclass initialiser.
-    let handler: Retained<OpenDocumentsHandler> = unsafe { msg_send![super(handler), init] };
+    let handler: Retained<AppHandler> = unsafe { msg_send![super(handler), init] };
 
-    // SAFETY: The selector names a method of this class that takes the
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: Each selector names a method of this class that takes the
     // notification as its only argument.
     unsafe {
-        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+        center.addObserver_selector_name_object(
             &handler,
             sel!(applicationWillFinishLaunching:),
             Some(NSApplicationWillFinishLaunchingNotification),
+            None,
+        );
+        center.addObserver_selector_name_object(
+            &handler,
+            sel!(applicationWillTerminate:),
+            Some(NSApplicationWillTerminateNotification),
             None,
         );
     }

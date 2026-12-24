@@ -12,17 +12,17 @@ on:
 permissions:
   contents: read
 
+env:
+  MACOS_ARCHS: aarch64 x86_64
+
 jobs:
-  dmg:
+  # Runs everything that is downloaded, from the tools to the crates' build
+  # scripts, so it is given no secret and can write nothing to the repository.
+  build:
     runs-on: macos-15
-    permissions:
-      # Making the release and uploading the image to it.
-      contents: write
-    env:
-      MACOS_ARCHS: aarch64 x86_64
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
       # rsvg-convert renders the icon. Each architecture needs its Rust
       # target, which the toolchain mise installs carries only the host's of.
@@ -34,7 +34,7 @@ jobs:
       # Keeps the compiled dependencies between runs, MuPDF for both
       # architectures above all.
       - name: Restore the cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The embedding model is half a gigabyte, pinned by the script that
       # fetches it, so it only changes with that script.
@@ -43,6 +43,42 @@ jobs:
         with:
           path: data/model
           key: model-${{ hashFiles('packaging/common/fetch-model.sh') }}
+
+      - run: mise run macos:app
+
+      # As a tar, since an artifact does not keep which files are executable.
+      - name: Pack the app
+        run: >-
+          tar --create --no-xattrs --no-mac-metadata
+          --file "$RUNNER_TEMP/app.tar" --directory target MelkkiPDF.app
+
+      - name: Hand the app to the signing job
+        uses: actions/upload-artifact@v7
+        with:
+          name: MelkkiPDF-app
+          path: ${{ runner.temp }}/app.tar
+
+  # Runs only the runner's own tools, cargo and jq among them, and this
+  # repository's scripts, which are called without mise so that nothing else
+  # comes along.
+  dmg:
+    needs: build
+    runs-on: macos-15
+    permissions:
+      # Making the release and uploading the image to it.
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: MelkkiPDF-app
+          path: ${{ runner.temp }}
+
+      - name: Unpack the app
+        run: |
+          mkdir target
+          tar --extract --file "$RUNNER_TEMP/app.tar" --directory target
 
       # A keychain of the run's own, so codesign finds the Developer ID
       # without a password prompt, and the certificate never touches disk
@@ -79,13 +115,13 @@ jobs:
           printenv NOTARY_KEY_P8 > "$RUNNER_TEMP/notary.p8"
           echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
 
-      - name: Build, sign and notarize the app and the disk image
+      - name: Sign and notarize the app and the disk image
         env:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-        run: mise run macos:dmg
+        run: packaging/macos/dmg.sh
 
-      - run: mise run macos:check
+      - run: packaging/macos/check.sh
 
       - name: Keep the disk image
         if: "!startsWith(github.ref, 'refs/tags/v')"
