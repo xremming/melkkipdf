@@ -40,6 +40,26 @@ fn reopening_a_document_restores_its_view() {
 }
 
 #[test]
+fn a_restored_page_renders_in_paged_mode_at_a_zoom_of_its_own() {
+    let t = tabs();
+    t.open("a.pdf", 60);
+    let a = t.viewer(0);
+    a.set_viewport(1000.0, 900.0);
+    a.set_continuous(false);
+    a.zoom_in();
+    a.go_to_page("50");
+    t.window.invoke_close_tab(0);
+    let _ = t.take_render_requests();
+
+    t.open("a.pdf", 60);
+    t.viewer(0).set_viewport(1000.0, 900.0);
+    assert_eq!(t.window.get_current_page(), 50);
+    let requests = t.take_render_requests();
+    assert!(requests.contains(&49), "the restored page was not asked for, only {requests:?}");
+    assert!(!requests.contains(&0), "asked for the first page, which is not shown");
+}
+
+#[test]
 fn a_document_never_opened_before_gets_the_defaults() {
     let t = tabs();
     t.open("a.pdf", 20);

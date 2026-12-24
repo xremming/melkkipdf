@@ -1170,12 +1170,10 @@ impl Viewer {
             if fit_active {
                 self.fit_to_view();
             }
-            if fit_active || density_changed {
-                if first {
-                    self.rerender_view();
-                } else {
-                    self.rerender_when_settled();
-                }
+            if first {
+                self.rerender_view();
+            } else if fit_active || density_changed {
+                self.rerender_when_settled();
             }
             // Viewport size affects paged centering and scroll limits.
             self.push_paged_offsets();
@@ -1954,17 +1952,20 @@ impl Viewer {
         self.update_current_page();
     }
 
-    /// Re-applies the current zoom after a layout change: re-fit if a fit mode is
-    /// active, otherwise just push the density.
+    /// Re-applies the current zoom after a layout change, re-fitting if a fit
+    /// mode is active, and renders the view.
     fn reapply_scale(&self) {
         if self.inner.borrow().fit != FitMode::Free {
             self.apply_fit();
         } else {
             self.apply_density();
+            self.rerender_view();
         }
     }
 
-    /// Rebuilds rows for the current spread mode and installs a fresh model.
+    /// Rebuilds rows for the current spread mode and installs a fresh model,
+    /// with nothing rendered. Asking for pages is left to the caller, as the
+    /// reader's place in the new rows is still to be found.
     fn build_layout(&self) {
         {
             let mut inner = self.inner.borrow_mut();
@@ -1985,7 +1986,6 @@ impl Viewer {
             window.set_row_height_pt(self.inner.borrow().ref_h_pt);
         }
         self.refresh_current_row();
-        self.request_current_row_if_paged();
         self.update_current_page();
         self.push_paged_offsets();
         self.build_thumb_model();
@@ -3262,12 +3262,6 @@ impl Viewer {
             (visible, neighbors)
         };
         self.dispatch(&visible, &neighbors);
-    }
-
-    fn request_current_row_if_paged(&self) {
-        if !self.inner.borrow().continuous {
-            self.request_current_row();
-        }
     }
 
     fn send(&self, page: usize, scale: f32, prefetch: bool) {

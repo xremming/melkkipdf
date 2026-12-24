@@ -617,6 +617,20 @@ impl Tabs {
         self.app.clipboard.copied()
     }
 
+    /// Drains and returns the 0-based pages every document opened with
+    /// [`Tabs::open`] has asked its worker to render, in order.
+    pub fn take_render_requests(&self) -> Vec<i32> {
+        let mut requests = Vec::new();
+        for (pages, _) in self.receivers.borrow().iter() {
+            while let Ok(message) = pages.try_recv() {
+                if let WorkerMessage::Render(request) = message {
+                    requests.push(request.page);
+                }
+            }
+        }
+        requests
+    }
+
     /// Drains and returns the screenshots every document opened with
     /// [`Tabs::open`] has asked its worker for, in order.
     pub fn take_screenshot_requests(&self) -> Vec<ScreenshotRequest> {

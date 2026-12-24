@@ -1,6 +1,7 @@
 //! Render-request prioritization. Run with `cargo test --features testing`.
 #![cfg(feature = "testing")]
 
+use melkkipdf::Spread;
 use melkkipdf::testing::Harness;
 
 #[test]
@@ -267,4 +268,35 @@ fn an_unchanged_viewport_asks_for_nothing() {
     h.viewport(1000.0, 900.0);
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
     assert!(h.take_render_requests().is_empty());
+}
+
+#[test]
+fn changing_the_spread_renders_the_page_shown() {
+    for (continuous, from, to) in [
+        (false, Spread::None, Spread::Odd),
+        (false, Spread::Odd, Spread::None),
+        (false, Spread::None, Spread::Even),
+        (true, Spread::None, Spread::Odd),
+    ] {
+        let h = Harness::uniform(100, 600.0, 800.0);
+        h.viewport(1000.0, 900.0);
+        h.viewer.set_continuous(continuous);
+        // A zoom of the reader's own, which no fit renders the view for.
+        h.viewer.zoom_in();
+        h.viewer.set_spread(from);
+        h.viewer.go_to_page("30");
+        let _ = h.take_render_requests();
+
+        h.viewer.set_spread(to);
+        let requests = h.take_render_requests();
+        assert!(
+            requests.contains(&29),
+            "{from:?} to {to:?}: page 30 was not asked for, only {requests:?}"
+        );
+        // Nor does it ask for pages where the row was in the old rows.
+        assert!(
+            requests.iter().all(|page| (15..45).contains(page)),
+            "{from:?} to {to:?}: asked for pages out of sight: {requests:?}"
+        );
+    }
 }
