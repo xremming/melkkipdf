@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Builds target/MelkkiPDF.app.
 #
-# By default the bundle is for the host's architecture and signed ad hoc,
-# which is enough to run it on the machine that built it. A release sets:
+# The bundle is signed ad hoc, which is enough to run it on the machine that
+# built it, and is by default for that machine's architecture. A release sets:
 #
 #   MACOS_ARCHS              The architectures to build, as Rust names them,
 #                            such as "aarch64 x86_64" for a universal binary.
 #                            Each needs its target: rustup target add
 #                            x86_64-apple-darwin aarch64-apple-darwin.
-#   MACOS_SIGNING_IDENTITY   The Developer ID Application certificate to sign
-#                            with, by name or SHA-1, from the keychain.
 #
-# dmg.sh then packs the bundle into a disk image and notarizes both.
+# dmg.sh then signs the bundle for a release, packs it into a disk image and
+# notarizes both, on its own so that a release can build without the signing
+# certificate anywhere near the code it downloads and runs.
 #
 # Needs rsvg-convert (brew install librsvg) to render the icon, and downloads
 # the embedding model, half a gigabyte, the first time.
@@ -103,12 +103,7 @@ EOF
 
 # The hardened runtime is what notarization requires; an ad hoc build runs
 # under it too, so whatever it would stop shows up before a release does.
-if [[ -n ${MACOS_SIGNING_IDENTITY:-} ]]; then
-    echo "Signing the bundle with $MACOS_SIGNING_IDENTITY."
-    codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$app"
-else
-    echo "Signing the bundle ad hoc."
-    codesign --force --options runtime --sign - "$app"
-fi
+echo "Signing the bundle ad hoc."
+codesign --force --options runtime --sign - "$app"
 
 echo "Done. Run it with: open $app"

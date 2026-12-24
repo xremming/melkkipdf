@@ -22,8 +22,8 @@ both use.
 | `flatpak/build.sh`                       | Builds the flatpak into an unsigned repo    |
 | `flatpak/publish.sh`                     | Signs the repo, given a key, and lays out the Pages site |
 | `flatpak/check.sh`                       | Checks the installed flatpak runs, ships the model, and its metadata validates |
-| `macos/build-app.sh`                     | Builds `target/MelkkiPDF.app`, ad hoc signed unless given a Developer ID |
-| `macos/dmg.sh`                           | Packs the app into `target/MelkkiPDF-<version>.dmg`, notarizing both when given a key |
+| `macos/build-app.sh`                     | Builds `target/MelkkiPDF.app`, ad hoc signed |
+| `macos/dmg.sh`                           | Packs the app into `target/MelkkiPDF-<version>.dmg`, signing and notarizing both when given a Developer ID and a key |
 | `macos/check.sh`                         | Checks the app and the image, and Gatekeeper's verdict once they are signed |
 
 Each script has a task in [`mise.toml`](../mise.toml), which is how CI and
@@ -83,7 +83,9 @@ is what CI does on every push, and it runs only on the machine that built it.
 Needs `rsvg-convert` (`brew install librsvg`) and Xcode's command line tools.
 
 A release is built by `.github/workflows/macos.yml` instead, which sets what
-the scripts read to make one anyone can open:
+the scripts read to make one anyone can open. Its `build` job runs
+`build-app.sh` and its `dmg` job `dmg.sh`, and only the latter sees the
+secrets, so none of the code a build downloads and runs gets near them.
 
 - `MACOS_ARCHS="aarch64 x86_64"` builds the binary for both and joins them
   into a universal one, for Apple silicon and Intel Macs alike. Each needs

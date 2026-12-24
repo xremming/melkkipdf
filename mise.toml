@@ -86,12 +86,12 @@ sources = [
 outputs = ["packaging/common/third-party-licenses.txt"]
 
 [tasks."macos:app"]
-description = "Build target/MelkkiPDF.app, signed for this machine only unless told otherwise"
+description = "Build target/MelkkiPDF.app, signed for this machine only"
 depends = ["licenses"]
 run = "packaging/macos/build-app.sh"
 
 [tasks."macos:dmg"]
-description = "Pack the app into target/MelkkiPDF-<version>.dmg, notarizing both when given a key"
+description = "Pack the app into target/MelkkiPDF-<version>.dmg, signing and notarizing both when given a Developer ID and a key"
 depends = ["macos:app"]
 run = "packaging/macos/dmg.sh"
 
