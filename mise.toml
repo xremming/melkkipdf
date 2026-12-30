@@ -34,7 +34,9 @@ run = 'cargo run --release -- "${usage_pdf?}"'
 
 [tasks.test]
 description = "Run the tests, headlessly"
-run = "cargo test --features testing"
+# Every suite runs even after one fails, so a single CI run shows all there is
+# to fix.
+run = "cargo test --features testing --no-fail-fast"
 
 [tasks."model:fetch"]
 description = "Download the embedding model for searching by meaning"

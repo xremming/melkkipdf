@@ -108,6 +108,13 @@ jobs:
     # The image with Visual Studio 2022, whose compiler is the newest that
     # mupdf-sys knows to build MuPDF with.
     runs-on: windows-2022
+    env:
+      # MuPDF's projects put off optimizing until the linker runs, which every
+      # test binary would then do all over again. cl reads this after its other
+      # options.
+      _CL_: /GL-
+      # Enough for a backtrace, and much less for the linker to write.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
