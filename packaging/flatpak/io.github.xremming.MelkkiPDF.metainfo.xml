@@ -46,6 +46,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.14.4" date="2026-12-30">
+      <description>
+        <p>
+          MelkkiPDF now comes for Windows as an installer for 64-bit Windows
+          10 and 11. It installs for you alone, without asking for an
+          administrator, and adds MelkkiPDF to the Start menu and to Open With
+          for PDFs, leaving your default PDF viewer as it is. The installer is
+          not signed yet, so SmartScreen warns about it; choose More info,
+          then Run anyway.
+        </p>
+      </description>
+    </release>
     <release version="0.14.3" date="2026-12-30">
       <description>
         <p>
