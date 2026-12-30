@@ -165,6 +165,9 @@ file, `documents.json`:
 - Flatpak: `~/.var/app/io.github.xremming.MelkkiPDF/.local/state/melkkipdf/`.
 - macOS: `~/Library/Application Support/io.github.xremming.MelkkiPDF/`.
 
+A file it cannot use, being damaged or written by a newer version, is renamed
+to `documents.json.bak` beside it, and a new one is started.
+
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE).

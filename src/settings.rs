@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::{ImageFilters, ViewSettings};
 
 /// Bumped whenever the file's layout changes incompatibly, so an old build
-/// never misreads a newer file as its own, nor overwrites it. Version 2 added
-/// bookmarks, which a version 1 build would silently drop on its next save.
+/// never misreads a newer file as its own, but backs it up before writing one.
+/// Version 2 added bookmarks, which a version 1 build would silently drop on
+/// its next save.
 const VERSION: u32 = 2;
 /// The oldest layout that still reads as the current one: version 1 only
 /// lacks bookmarks, which default to none.
@@ -158,13 +159,11 @@ impl Store {
         }
     }
 
-    /// Loads the store from `file`. A missing file is simply an empty store. An
-    /// unreadable one is moved aside to a backup (see [`backup_path`]), rather
-    /// than overwritten by the next save, and the store starts empty.
-    ///
-    /// A file written by a newer version is left where it is and the store
-    /// never writes it, so running an older build does not lose what the
-    /// newer one remembered. That run remembers nothing.
+    /// Loads the store from `file`. A missing file is simply an empty store. One
+    /// that cannot be used, being corrupt or written by a newer version, is
+    /// moved aside to a backup (see [`backup_path`]), rather than overwritten by
+    /// the next save. The store then starts empty and saves as usual, so a bad
+    /// file never stops this run from being remembered.
     pub fn load(file: PathBuf) -> Self {
         let mut store = Self { file: Some(file.clone()), ..Self::in_memory() };
         let contents = match fs::read(&file) {
@@ -182,24 +181,17 @@ impl Store {
         struct Versioned {
             version: u32,
         }
-        if let Ok(Versioned { version }) = serde_json::from_slice(&contents)
-            && version > VERSION
-        {
-            eprintln!(
-                "Settings in {} come from a newer version, so they are left alone and nothing \
-                 is remembered this run.",
-                file.display()
-            );
-            store.file = None;
-            return store;
-        }
-
-        let parsed = serde_json::from_slice::<StateFile>(&contents)
-            .map_err(|err| err.to_string())
-            .and_then(|state| match state.version {
-                OLDEST_READABLE..=VERSION => Ok(state),
-                other => Err(format!("unknown version {other}")),
-            });
+        let parsed = match serde_json::from_slice(&contents) {
+            Ok(Versioned { version }) if version > VERSION => {
+                Err(format!("version {version} is newer than the supported {VERSION}"))
+            }
+            _ => serde_json::from_slice::<StateFile>(&contents)
+                .map_err(|err| err.to_string())
+                .and_then(|state| match state.version {
+                    OLDEST_READABLE..=VERSION => Ok(state),
+                    other => Err(format!("unknown version {other}")),
+                }),
+        };
         match parsed {
             Ok(state) => {
                 store.documents =
@@ -210,12 +202,12 @@ impl Store {
             Err(err) => {
                 let backup = backup_path(&file);
                 eprintln!(
-                    "Settings in {} are unreadable ({err}), so they were moved to {}.",
+                    "Settings in {} cannot be used ({err}), so they are moved to {}.",
                     file.display(),
                     backup.display()
                 );
                 if let Err(err) = fs::rename(&file, &backup) {
-                    eprintln!("Failed to move the unreadable settings aside: {err}.");
+                    eprintln!("Failed to move the unusable settings aside: {err}.");
                 }
             }
         }
@@ -448,9 +440,9 @@ fn least_used<T: Copy + PartialEq>(
         .expect("there is always a choice")
 }
 
-/// Where to move an unreadable settings `file`: `<file>.bak`, or the first of
+/// Where to move an unusable settings `file`: `<file>.bak`, or the first of
 /// `<file>.1.bak`, `<file>.2.bak` and so on that is free, so a second
-/// unreadable file never replaces the backup of the first.
+/// unusable file never replaces the backup of the first.
 fn backup_path(file: &Path) -> PathBuf {
     let first = file.with_extension("json.bak");
     if !first.exists() {
@@ -642,17 +634,25 @@ mod tests {
     }
 
     #[test]
-    fn a_file_from_a_newer_version_is_left_alone() {
-        let directory = scratch("version");
-        let file = directory.join("documents.json");
+    fn an_unusable_file_does_not_stop_saving() {
         let newer = r#"{"version": 99, "documents": {"a new": "layout"}}"#;
-        std::fs::write(&file, newer).unwrap();
+        // The layout still parses here, so only the version gives it away.
+        let newer_alike = r#"{"version": 99, "documents": []}"#;
+        for contents in [newer, newer_alike, r#"{"version": 0}"#, "{ not json"] {
+            let directory = scratch("unusable");
+            let file = directory.join("documents.json");
+            std::fs::write(&file, contents).unwrap();
 
-        let mut store = Store::load(file.clone());
-        store.update(Path::new("/docs/a.pdf"), custom());
-        store.save().unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
-        assert!(!directory.join("documents.json.bak").exists());
+            let mut store = Store::load(file.clone());
+            assert_eq!(store.session(), Session::default());
+            store.update(Path::new("/docs/a.pdf"), custom());
+            store.save().unwrap();
+
+            let loaded = Store::load(file);
+            assert_eq!(loaded.document(Path::new("/docs/a.pdf")), Some(custom()), "{contents}");
+            let backup = std::fs::read_to_string(directory.join("documents.json.bak")).unwrap();
+            assert_eq!(backup, contents);
+        }
     }
 
     #[test]
