@@ -1,0 +1,84 @@
+name: Windows
+
+# A tag builds the installer, checks it by using it, and publishes it on the
+# tag's GitHub release, making the release if no other workflow has yet. A
+# manual run does all but the publishing. Either keeps the installer as the
+# run's artifact. It is not signed, so SmartScreen warns about the download.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    # The image with Visual Studio 2022, whose compiler is the newest that
+    # mupdf-sys knows to build MuPDF with.
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The first bash Windows finds may be the one that starts WSL.
+      MISE_BASH_PATH: C:\Program Files\Git\bin\bash.exe
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+
+      # Keeps the compiled dependencies between runs, MuPDF above all.
+      - name: Restore the cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      # The embedding model is half a gigabyte, pinned by the script that
+      # fetches it, so it only changes with that script.
+      - name: Restore the embedding model
+        uses: actions/cache@v6
+        with:
+          path: data/model
+          key: model-${{ hashFiles('packaging/common/fetch-model.sh') }}
+
+      - run: mise run windows:installer
+      - run: mise run windows:check
+
+      - name: Keep the installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: MelkkiPDF-setup
+          path: target/MelkkiPDF-*-setup.exe
+          if-no-files-found: error
+          # Already compressed.
+          compression-level: 0
+
+  # Apart from the build, so only this may write to the repository, and on
+  # Linux, which has the xmllint that reads the release notes.
+  publish:
+    needs: installer
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      # Making the release and uploading the installer to it.
+      contents: write
+    steps:
+      # No mise here, unlike in every other job: the runner has the cargo, jq and
+      # gh that release.sh needs, and the fewer actions run where the token can
+      # write the better.
+      - uses: actions/checkout@v7
+
+      - name: Install xmllint
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libxml2-utils
+
+      - name: Fetch the installer
+        uses: actions/download-artifact@v8
+        with:
+          name: MelkkiPDF-setup
+          path: target
+
+      # A rerun replaces the installer.
+      - name: Publish the installer on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/common/release.sh publish target/MelkkiPDF-*-setup.exe

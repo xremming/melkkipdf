@@ -1,6 +1,6 @@
 # MelkkiPDF
 
-A fast, minimal PDF viewer for Linux and macOS, inspired by
+A fast, minimal PDF viewer for Linux, macOS and Windows, inspired by
 [SumatraPDF][sumatra]. Built with [Slint][slint] and [MuPDF][mupdf].
 
 ## Install
@@ -29,6 +29,13 @@ it, and drag MelkkiPDF onto Applications. It is signed and notarized, so it
 opens like any other app. There are no automatic updates on macOS yet;
 download the next release the same way.
 
+On 64-bit Windows 10 or 11, download `MelkkiPDF-<version>-setup.exe` from the
+[latest release](https://github.com/xremming/melkkipdf/releases/latest) and run
+it. It installs for you alone, so it asks for no administrator, and adds
+MelkkiPDF to the Start menu and to Open With for PDFs. It is not signed yet, so
+SmartScreen warns about it; choose More info, then Run anyway. Running a newer
+installer updates the viewer.
+
 ## Build from source
 
 Needs MuPDF's build dependencies (a C compiler, `clang` and `libclang` for
@@ -56,6 +63,10 @@ Finder can open PDFs with, signed only for the machine that built it; see
 [packaging/README.md](packaging/README.md) for the signed disk image a release
 publishes.
 
+On Windows, building needs Visual Studio 2022 with the C++ workload and LLVM,
+and `mise run windows:installer` packs the installer; see
+[packaging/README.md](packaging/README.md).
+
 The tests drive the window headlessly, so they need no display:
 
 ```sh
@@ -66,8 +77,8 @@ mise run test    # cargo test --features testing
 
 The search sidebar's "Meaning" mode ranks pages by an embedding model,
 [potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M),
-which is not in the repository. The flatpak and the macOS bundle download
-it when they are built and ship it shrunk to int8, about 150 MB. For a
+which is not in the repository. The packages download it when they are built
+and ship it shrunk to int8, about 150 MB. For a
 build from source, download it once, half a gigabyte, with:
 
 ```sh
@@ -75,9 +86,9 @@ mise run model:fetch    # into data/model, where mise points the viewer
 ```
 
 A build run outside mise looks for the model in `MELKKIPDF_MODEL_DIR`, then
-beside its own binary where the flatpak and the bundle put it, then under the
-platform's data directory: `~/.local/share/melkkipdf/model` on Linux,
-`~/Library/Application Support/melkkipdf/model` on macOS. Without it, the
+beside its own binary where the packages put it, then under the platform's data directory: `~/.local/share/melkkipdf/model` on Linux,
+`~/Library/Application Support/melkkipdf/model` on macOS,
+`%APPDATA%\melkkipdf\model` on Windows. Without it, the
 mode says so, and exact search is unaffected. The model is read into memory
 the first time a document is searched by meaning, which takes a few seconds
 and about 500 MB. `mise run test:model` runs the tests that need it.
@@ -164,6 +175,7 @@ file, `documents.json`:
 - Linux: `~/.local/state/melkkipdf/`, or `$XDG_STATE_HOME/melkkipdf/`.
 - Flatpak: `~/.var/app/io.github.xremming.MelkkiPDF/.local/state/melkkipdf/`.
 - macOS: `~/Library/Application Support/io.github.xremming.MelkkiPDF/`.
+- Windows: `%APPDATA%\io.github.xremming.MelkkiPDF\`.
 
 A file it cannot use, being damaged or written by a newer version, is renamed
 to `documents.json.bak` beside it, and a new one is started.

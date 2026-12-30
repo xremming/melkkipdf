@@ -2,8 +2,8 @@
 # Writes packaging/common/third-party-licenses.txt, the licences of everything
 # built into the viewer that is not its own: MuPDF and the libraries and data
 # it compiles in, the toolbar icons, the embedding model, and every crate. The
-# flatpak and the macOS bundle ship it beside LICENSE, as the MIT, BSD, Apache
-# and font licences ask of a binary.
+# packages ship it beside LICENSE, as the MIT, BSD, Apache and font licences
+# ask of a binary.
 #
 # The crates' part comes from cargo-about and the rest from the sources
 # mupdf-sys unpacks and from packaging/common/licenses, so whenever Cargo.lock

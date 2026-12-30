@@ -3,7 +3,9 @@
 # has its release entry in the metainfo, the tag is new, the branch is main,
 # and nothing is uncommitted, which covers a stale cargo-sources.json once it
 # has been regenerated. The /release skill runs this on the release it has
-# prepared, before tagging it. With notes, it prints the release notes instead.
+# prepared, before tagging it. With notes, it prints the release notes instead,
+# and with publish and a file, as the tag's workflows run it, it puts the file
+# on the tag's GitHub release.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -54,7 +56,7 @@ check() {
 }
 
 # Prints the release notes of the version in Cargo.toml, the paragraphs of its
-# entry in the metainfo, for the GitHub release the macOS workflow makes.
+# entry in the metainfo, for the GitHub release.
 notes() {
     local entry="//releases/release[@version='$version']/description/p"
     local count i
@@ -71,11 +73,31 @@ notes() {
     done
 }
 
+# Puts a file on the tag's GitHub release, making the release if there is none
+# yet. Publishing the same file again replaces it.
+publish() {
+    local file=$1
+    if [[ ${GITHUB_REF_NAME:-$tag} != "$tag" ]]; then
+        echo "The tag is $GITHUB_REF_NAME, but Cargo.toml says $version." >&2
+        exit 1
+    fi
+    if ! gh release view "$tag" >/dev/null 2>&1; then
+        local text
+        text=$(notes)
+        # Every platform's workflow runs on the same tag, so another may make
+        # the release first, and then this one only has to add to it.
+        gh release create "$tag" --verify-tag --title "MelkkiPDF $version" --notes "$text" \
+            || gh release view "$tag" >/dev/null
+    fi
+    gh release upload "$tag" "$file" --clobber
+}
+
 case ${1:-check} in
     check) check ;;
     notes) notes ;;
+    publish) publish "${2:?give the file to publish}" ;;
     *)
-        echo "usage: $0 [check | notes]" >&2
+        echo "usage: $0 [check | notes | publish <file>]" >&2
         exit 2
         ;;
 esac

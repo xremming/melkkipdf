@@ -2,7 +2,7 @@ name: macOS
 
 # A tag builds the universal app, signs and notarizes it and its disk image,
 # and publishes the image on the tag's GitHub release, making the release if
-# the tag has none yet. A manual run does all but the publishing and keeps the
+# no other workflow has yet. A manual run does all but the publishing and keeps the
 # image as the run's artifact, to try a signed build before tagging one.
 on:
   push:
@@ -96,22 +96,12 @@ jobs:
           # Already compressed, and half the size of the app.
           compression-level: 0
 
-      # The flatpak workflow publishes to Pages, not to the release, so the
-      # release is this workflow's to make. A rerun replaces the image.
+      # A rerun replaces the image.
       - name: Publish the disk image on the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          dmg=$(ls target/MelkkiPDF-*.dmg)
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" "$dmg" --clobber
-          else
-            packaging/common/release.sh notes > "$RUNNER_TEMP/notes.md"
-            gh release create "$TAG" "$dmg" --verify-tag \
-              --title "MelkkiPDF ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
+        run: packaging/common/release.sh publish target/MelkkiPDF-*.dmg
 
       - name: Remove the signing keychain and the notary key
         if: always()

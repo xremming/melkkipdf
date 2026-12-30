@@ -4,9 +4,8 @@
 //! and so come out the same whatever the weights are scaled by. The
 //! tokenizer and the config go along unchanged.
 //!
-//! The viewer reads the result as it reads the original, so the flatpak and
-//! the macOS bundle run this on the downloaded model rather than ship four
-//! bytes per weight.
+//! The viewer reads the result as it reads the original, so the packages run
+//! this on the downloaded model rather than ship four bytes per weight.
 //! Run: `cargo run --release --example quantize_model -- <source dir> <destination dir>`.
 
 use std::error::Error;

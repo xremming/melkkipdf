@@ -14,7 +14,7 @@ MELKKIPDF_MODEL_DIR = "{{config_root}}/data/model"
 # Pinned rather than "latest", so CI and every laptop compile the same thing
 # and a new stable cannot turn a branch red on its own. Bump it deliberately.
 rust = { version = "1.100", components = ["rustfmt", "clippy"] }
-# The macOS bundle and the release check read the version with it.
+# The macOS and Windows packages and the release check read the version with it.
 jq = "1.8"
 # Runs the flatpak cargo generator with its two dependencies, in place of a
 # hand-rolled virtualenv.
@@ -98,6 +98,30 @@ run = "packaging/macos/dmg.sh"
 [tasks."macos:check"]
 description = "Check the app and the disk image, and Gatekeeper's verdict once they are signed"
 run = "packaging/macos/check.sh"
+
+# The Windows tasks run in Git Bash, as mise would otherwise hand them to cmd.
+# Where it finds WSL's bash first, set MISE_BASH_PATH to Git's. The licences
+# are not a dependency as they are of the other packages, since what generates
+# them does not run there; CI checks the committed ones are current.
+[tasks."windows:app"]
+description = "Build target/MelkkiPDF, the directory the Windows installer installs"
+shell = "bash -c"
+run = "packaging/windows/build-app.sh"
+
+[tasks."windows:installer"]
+description = "Pack the app into target/MelkkiPDF-<version>-setup.exe"
+depends = ["windows:app"]
+shell = "bash -c"
+run = "packaging/windows/installer.sh"
+
+[tasks."windows:check"]
+description = "Check the Windows installer by installing, starting and uninstalling the viewer"
+shell = "bash -c"
+run = "packaging/windows/check.sh"
+
+[tasks."windows:icon"]
+description = "Regenerate the Windows icon from the SVG, on Linux or macOS"
+run = "packaging/windows/generate-icon.sh"
 
 [tasks."flatpak:sources"]
 description = "Regenerate the vendored crate list from Cargo.lock"
