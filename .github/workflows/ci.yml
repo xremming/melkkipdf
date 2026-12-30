@@ -67,7 +67,10 @@ jobs:
 
       - run: mise run clippy
 
-  test:
+  # The tests, on each platform, only once every check above passes, as those
+  # are quicker to say that a commit needs another go.
+  test-linux:
+    needs: [rustfmt, shellcheck, licenses, clippy]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -88,9 +91,20 @@ jobs:
       # i-slint-backend-testing, so they need no display.
       - run: mise run test
 
-  # The same tests on Windows, where paths, sockets and file locks differ most
-  # from the rest.
+  test-macos:
+    needs: [rustfmt, shellcheck, licenses, clippy]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+
+      - name: Restore the cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - run: mise run test
+
   test-windows:
+    needs: [rustfmt, shellcheck, licenses, clippy]
     # The image with Visual Studio 2022, whose compiler is the newest that
     # mupdf-sys knows to build MuPDF with.
     runs-on: windows-2022
@@ -103,10 +117,14 @@ jobs:
 
       - run: mise run test
 
+  # The packages, each only once the platform's tests pass, as there is no use in
+  # packing a viewer that fails them.
+
   # The macOS bundle and its disk image, for this runner's architecture and
   # unsigned, so a change that breaks either shows before a release signs and
   # notarizes them.
-  macos:
+  build-macos:
+    needs: test-macos
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -128,8 +146,9 @@ jobs:
       - run: mise run macos:check
 
   # The Windows installer, which is installed, started and uninstalled again.
-  windows:
-    # As for the tests.
+  build-windows:
+    needs: test-windows
+    # The same image as the tests, for the same reason.
     runs-on: windows-2022
     defaults:
       run:
@@ -153,9 +172,10 @@ jobs:
       - run: mise run windows:installer
       - run: mise run windows:check
 
-  # Independent of the Rust checks: proves the manifest still builds and that
-  # what it produces is a usable app, without publishing anything.
-  flatpak:
+  # The flatpak: proves the manifest still builds and that what it produces is a
+  # usable app, without publishing anything.
+  build-linux:
+    needs: test-linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
