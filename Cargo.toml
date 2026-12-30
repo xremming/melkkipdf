@@ -53,6 +53,11 @@ i-slint-backend-testing = { version = "1.19", optional = true }
 # falls back to the X11 clipboard through XWayland, as Slint does.
 arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 
+[target.'cfg(windows)'.dependencies]
+# Unix sockets, which a later instance hands its documents to the first over.
+# Windows has them, but the standard library does not offer them there yet.
+uds_windows = "1.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -73,6 +78,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 
 [build-dependencies]
 slint-build = "1.19"
+winresource = "0.1.34"
 
 # MuPDF is heavy to compile; optimize it even in debug builds so rendering
 # is usable while iterating on the viewer itself.
@@ -84,6 +90,6 @@ i-slint-backend-testing = "1.19"
 # How the tests send a pinch, which the public window events have no way to
 # carry. The same release as the one Slint pins, so the two are one crate.
 i-slint-core = { version = "1.19", default-features = false }
-# The quantize_model example, which the flatpak and the macOS bundle run on
-# the embedding model they ship. The version model2vec-rs reads with.
+# The quantize_model example, which the packages run on the embedding model
+# they ship. The version model2vec-rs reads with.
 safetensors = "0.5"

@@ -9,4 +9,24 @@ fn main() {
         config = config.with_style("cupertino-dark".into());
     }
     slint_build::compile_with_config("ui/app.slint", config).expect("failed to compile Slint UI");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_windows_resources();
+    }
+}
+
+/// Gives the binary its icon and the details Explorer shows of it, which on
+/// Windows are part of the file rather than of what is installed around it.
+/// The version comes from Cargo.toml by itself.
+fn embed_windows_resources() {
+    const ICON: &str = "packaging/windows/MelkkiPDF.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    winresource::WindowsResource::new()
+        .set_icon(ICON)
+        .set("ProductName", "MelkkiPDF")
+        // What Open With and the Task Manager call the program.
+        .set("FileDescription", "MelkkiPDF")
+        .set("LegalCopyright", "Copyright © 2026 Maximilian Remming. GNU AGPL 3.0 or later.")
+        .compile()
+        .expect("failed to embed the Windows resources");
 }

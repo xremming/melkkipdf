@@ -1196,6 +1196,9 @@ export component MainWindow inherits Window {
     in property <length> paged-content-w;
     in property <length> paged-content-h;
 
+    // Linux and macOS take the icon from the desktop entry and the bundle, but
+    // Windows shows a blank one in the title bar and the taskbar without this.
+    icon: @image-url("../data/icons/hicolor/scalable/apps/io.github.xremming.MelkkiPDF.svg");
     title: root.doc-title == "" ? "melkkipdf" : root.doc-title + " — melkkipdf";
     preferred-width: 1000px;
     preferred-height: 1000px;

@@ -4,7 +4,6 @@
 //! [`Viewer`]; the `testing` feature exposes a headless [`testing::Harness`] that
 //! drives it without an event loop for integration tests.
 
-#[cfg(unix)]
 mod clipboard;
 mod color;
 mod images;
@@ -1021,7 +1020,6 @@ fn sync_text_input(window: &MainWindow) {
 /// runs the event loop until the window closes. When the viewer is already
 /// running, `paths` open as tabs in its window instead.
 pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
-    #[cfg(unix)]
     let listener = match instance::claim(&paths) {
         instance::Claim::First(listener) => Some(listener),
         instance::Claim::Forwarded => return Ok(()),
@@ -1104,7 +1102,6 @@ pub fn run(paths: Vec<String>) -> Result<(), Box<dyn Error>> {
         app.open(path);
     }
 
-    #[cfg(unix)]
     if let Some(listener) = listener {
         let (requests, received) = mpsc::channel();
         window.on_documents_requested({
