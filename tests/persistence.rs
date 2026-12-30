@@ -6,6 +6,8 @@
 mod common;
 
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use common::{Scratch, write_pdf};
 use melkkipdf::Spread;
@@ -18,6 +20,20 @@ fn tabs() -> Tabs {
 /// A window remembering its settings in `file`, as one run of the app.
 fn run_with(file: &Path) -> Tabs {
     Tabs::with_settings_file(file.to_path_buf())
+}
+
+/// Deletes the document at `path`, which a run that has ended had open. Its
+/// workers let go of the file shortly after the run does, and until then
+/// Windows refuses to delete it.
+fn delete(path: &Path) {
+    let started = Instant::now();
+    while let Err(err) = std::fs::remove_file(path) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "failed to delete the document: {err}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -123,7 +139,7 @@ fn a_document_gone_since_last_time_is_not_reopened() {
         run.open_file(&b);
         run.save();
     }
-    std::fs::remove_file(&a).unwrap();
+    delete(&a);
 
     let run = run_with(&settings);
     run.restore();
