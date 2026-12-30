@@ -46,6 +46,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.14.2" date="2026-12-30">
+      <description>
+        <p>
+          Page thumbnails (T) now take the shape of their page, so a slide or
+          a receipt no longer looks like a portrait page with blank paper
+          around it. Clicking the blank space at the end of a page's text no
+          longer closes the viewer. On a Mac, the Caps Lock and input source
+          indicators no longer float over the page after the search is closed.
+        </p>
+      </description>
+    </release>
     <release version="0.14.1" date="2026-10-05">
       <description>
         <p>
