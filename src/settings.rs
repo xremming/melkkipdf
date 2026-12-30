@@ -133,8 +133,9 @@ pub struct Store {
 
 impl Store {
     /// The store in the platform's usual place: `$XDG_STATE_HOME/melkkipdf`
-    /// on Linux (inside the flatpak's own directory when sandboxed) and the
-    /// application support directory on macOS, which has no state directory.
+    /// on Linux (inside the flatpak's own directory when sandboxed), and the
+    /// application support directory on macOS and the roaming application
+    /// data directory on Windows, which have no state directory.
     pub fn open_default() -> Self {
         let directory = dirs::state_dir()
             .map(|dir| dir.join("melkkipdf"))

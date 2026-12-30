@@ -1,7 +1,8 @@
 //! Keeps to one running viewer, so documents opened while it runs become tabs
 //! in its window rather than windows of their own.
 //!
-//! The first instance takes a lock and listens on a Unix socket beside it. A
+//! The first instance takes a lock and listens on a Unix socket beside it,
+//! which Windows has too, though not yet in the standard library. A
 //! later one finds the lock taken, sends its documents over the socket and
 //! exits. The lock, rather than the socket, decides which instance is first,
 //! because a socket file outlives an instance that crashed but its lock does
@@ -9,11 +10,15 @@
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
 
 const LOCK_NAME: &str = "instance.lock";
 const SOCKET_NAME: &str = "instance.sock";
@@ -123,9 +128,10 @@ fn try_claim(directory: &Path, paths: &[String], may_forward: bool) -> io::Resul
 
 /// Where the lock and socket live: the user's runtime directory on Linux, or
 /// the part of it a flatpak shares between its instances when sandboxed, and
-/// the per-user temporary directory on macOS, which has no runtime directory.
+/// the per-user temporary directory on macOS and Windows, which have no
+/// runtime directory.
 fn directory() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", windows)) {
         return Some(std::env::temp_dir().join("melkkipdf"));
     }
     let runtime = dirs::runtime_dir()?;
@@ -217,11 +223,14 @@ mod tests {
         let (requests, received) = mpsc::channel();
         listener.serve(requests, || {});
 
-        let paths = ["/docs/a.pdf".to_owned(), "b.pdf".to_owned()];
+        // Built from a directory of this system's, as "/docs" is not absolute
+        // on Windows.
+        let absolute = directory.0.join("a.pdf").to_string_lossy().into_owned();
+        let paths = [absolute.clone(), "b.pdf".to_owned()];
         assert!(matches!(claim_in(&directory.0, &paths, true), Claim::Forwarded));
 
         let relative = std::env::current_dir().unwrap().join("b.pdf");
-        let expected = vec!["/docs/a.pdf".to_owned(), relative.to_string_lossy().into_owned()];
+        let expected = vec![absolute, relative.to_string_lossy().into_owned()];
         assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
     }
 

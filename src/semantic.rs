@@ -23,9 +23,10 @@ use crate::MainWindow;
 /// should look somewhere other than where it is shipped.
 const MODEL_DIR_VARIABLE: &str = "MELKKIPDF_MODEL_DIR";
 /// Where the model is shipped, from the directory the viewer's binary is
-/// in: the flatpak installs it under `/app/share`, and the macOS bundle
-/// keeps it beside the binary's directory in `Resources`.
-const SHIPPED_MODEL_DIRS: [&str; 2] = ["../share/melkkipdf/model", "../Resources/model"];
+/// in: the flatpak installs it under `/app/share`, the macOS bundle keeps it
+/// beside the binary's directory in `Resources`, and the Windows installer
+/// puts it beside the binary itself.
+const SHIPPED_MODEL_DIRS: [&str; 3] = ["../share/melkkipdf/model", "../Resources/model", "model"];
 /// Where the model is looked for otherwise, under the platform's data
 /// directory.
 const MODEL_DIR: &str = "melkkipdf/model";
@@ -444,7 +445,7 @@ mod tests {
     fn the_shipped_model_is_found_beside_the_binary() {
         let root = std::env::temp_dir().join(format!("melkkipdf-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        // Neither layout: nothing shipped.
+        // None of the layouts: nothing shipped.
         std::fs::create_dir_all(root.join("flatpak/bin")).unwrap();
         assert_eq!(shipped_model_dir(&root.join("flatpak/bin/melkkipdf")), None);
         // The flatpak's layout, and the macOS bundle's.
@@ -458,6 +459,12 @@ mod tests {
         assert_eq!(
             shipped_model_dir(&root.join("App.app/Contents/MacOS/melkkipdf")),
             Some(root.join("App.app/Contents/MacOS/../Resources/model"))
+        );
+        // The Windows installer's.
+        std::fs::create_dir_all(root.join("MelkkiPDF/model")).unwrap();
+        assert_eq!(
+            shipped_model_dir(&root.join("MelkkiPDF/melkkipdf.exe")),
+            Some(root.join("MelkkiPDF/model"))
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
