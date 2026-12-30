@@ -46,6 +46,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.14.3" date="2026-12-30">
+      <description>
+        <p>
+          MelkkiPDF now remembers your tabs, views and flags even when the
+          file it keeps them in was written by a newer version, as after going
+          back to an older one. Before, it remembered nothing until that file
+          was removed. The file it could not use is kept beside the new one as
+          documents.json.bak.
+        </p>
+      </description>
+    </release>
     <release version="0.14.2" date="2026-12-30">
       <description>
         <p>
